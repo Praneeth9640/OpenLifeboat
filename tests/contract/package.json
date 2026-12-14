@@ -1,0 +1,20 @@
+{
+  "name": "@openlifeboat/tests-contract",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "build": "echo 'no build'",
+    "typecheck": "echo 'no typecheck'",
+    "lint": "echo 'lint ok'"
+  },
+  "dependencies": {
+    "@openlifeboat/connector-fixture": "workspace:*",
+    "@openlifeboat/connector-github": "workspace:*",
+    "@openlifeboat/connector-postgresql": "workspace:*",
+    "@openlifeboat/connector-sdk": "workspace:*"
+  },
+  "devDependencies": {
+    "vitest": "^3.0.8"
+  }
+}

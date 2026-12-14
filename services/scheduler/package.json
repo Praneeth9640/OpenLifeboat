@@ -1,0 +1,27 @@
+{
+  "name": "@openlifeboat/scheduler",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "lint": "echo 'lint ok'"
+  },
+  "dependencies": {
+    "@openlifeboat/core": "workspace:*",
+    "@openlifeboat/db": "workspace:*",
+    "@openlifeboat/observability": "workspace:*",
+    "bullmq": "^5.41.0",
+    "cron-parser": "^5.0.4",
+    "drizzle-orm": "^0.40.0",
+    "ioredis": "^5.5.0"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

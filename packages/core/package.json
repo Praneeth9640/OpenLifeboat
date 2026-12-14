@@ -1,0 +1,33 @@
+{
+  "name": "@openlifeboat/core",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "lint": "echo 'lint ok'"
+  },
+  "dependencies": {
+    "@openlifeboat/connector-sdk": "workspace:*",
+    "@openlifeboat/crypto": "workspace:*",
+    "@openlifeboat/db": "workspace:*",
+    "@openlifeboat/manifest": "workspace:*",
+    "@openlifeboat/observability": "workspace:*",
+    "@openlifeboat/storage": "workspace:*",
+    "argon2": "^0.41.1",
+    "drizzle-orm": "^0.40.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

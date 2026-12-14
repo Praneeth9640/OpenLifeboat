@@ -1,0 +1,15 @@
+packages:
+  - "apps/*"
+  - "services/*"
+  - "packages/*"
+  - "connectors/*"
+  - "tests/*"
+
+onlyBuiltDependencies:
+  - argon2
+  - esbuild
+  - msgpackr-extract
+allowBuilds:
+  argon2: true
+  esbuild: true
+  msgpackr-extract: true

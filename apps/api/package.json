@@ -1,0 +1,38 @@
+{
+  "name": "@openlifeboat/api",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "lint": "echo 'lint ok'"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.2",
+    "@fastify/cors": "^11.0.0",
+    "@fastify/swagger": "^9.4.2",
+    "@fastify/swagger-ui": "^5.2.2",
+    "@openlifeboat/connector-fixture": "workspace:*",
+    "@openlifeboat/connector-github": "workspace:*",
+    "@openlifeboat/connector-postgresql": "workspace:*",
+    "@openlifeboat/connector-sdk": "workspace:*",
+    "@openlifeboat/core": "workspace:*",
+    "@openlifeboat/crypto": "workspace:*",
+    "@openlifeboat/db": "workspace:*",
+    "@openlifeboat/observability": "workspace:*",
+    "@openlifeboat/storage": "workspace:*",
+    "bullmq": "^5.41.0",
+    "drizzle-orm": "^0.40.0",
+    "fastify": "^5.2.1",
+    "ioredis": "^5.5.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

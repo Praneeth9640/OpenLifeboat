@@ -1,0 +1,16 @@
+node_modules/
+dist/
+build/
+.turbo/
+coverage/
+.env
+.env.local
+*.log
+.DS_Store
+*.tsbuildinfo
+.vite/
+deploy/docker/data/
+tmp/
+.idea/
+.vscode/
+OpenLifeboat_Complete_Project_Requirements_SRS.docx
