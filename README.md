@@ -9,7 +9,10 @@ OpenLifeboat is a self-hosted backup tool for PostgreSQL and GitHub. After each 
 throwaway database, count the rows of every table, and tell you whether it worked. You find out about a broken backup the
 same night, not during an outage.
 
-![A PostgreSQL backup whose recovery drill restored and compared every table](docs/images/recovery.png)
+![Demo: two PostgreSQL backups pass their integrity check. The test restore of the first passes with every row. The second fails with the error: relation "regions" does not exist](docs/images/demo.gif)
+
+Both backups in this recording pass their integrity check. The second still cannot be restored: a table has a check that
+calls a function, and that function cannot find its table while the backup is being loaded.
 
 ## Start
 
@@ -43,6 +46,8 @@ OpenLifeboat therefore reports three separate facts:
 | **Succeeded** | Was everything captured? | Missing resources make a backup *partial*, never *succeeded* |
 | **Intact** | Are the stored files unchanged? | SHA-256 of every file and of the manifest |
 | **Restore tested** | Does it really restore? | A recovery drill restores it and compares the result |
+
+![A PostgreSQL backup whose recovery drill restored and compared every table](docs/images/recovery.png)
 
 ## What it backs up
 
