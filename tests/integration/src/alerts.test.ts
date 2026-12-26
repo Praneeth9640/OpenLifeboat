@@ -1,7 +1,7 @@
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { afterEach, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   createAlertChannel,
   deleteAlertChannel,
@@ -102,6 +102,18 @@ describeWithDatabase("alerts", () => {
     expect((await deliveries(id))[0]!.status).toBe("failed");
     const [listed] = await listAlertChannels(ctx.db, tenant.organizationId);
     expect(listed!.lastError).toBe("Answered with status 500");
+  });
+
+  it("sends an alert at once even if the database clock is ahead", async () => {
+    const { tenant, id } = await channel({ type: "slack", url: "https://hooks.example/x" });
+    await ctx.db.execute(sql`alter table alert_deliveries alter column next_attempt_at set default now() + interval '1 minute'`);
+    try {
+      await notifyOrg(ctx.db, tenant.organizationId, "backup.failed", "t", "b");
+    } finally {
+      await ctx.db.execute(sql`alter table alert_deliveries alter column next_attempt_at set default now()`);
+    }
+    expect(await deliverAlerts(ctx.db, async () => {})).toBe(1);
+    expect((await deliveries(id))[0]!.status).toBe("sent");
   });
 
   it("does not send an alert twice when several workers look at the same time", async () => {

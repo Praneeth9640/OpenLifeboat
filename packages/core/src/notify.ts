@@ -34,6 +34,10 @@ export async function notifyOrg(
       ),
     );
   if (channels.length) {
-    await db.insert(alertDeliveries).values(channels.map((c) => ({ channelId: c.id, eventType, title, body })));
+    // Due by the same clock that deliverAlerts reads. The database clock can be slightly ahead of it.
+    const nextAttemptAt = new Date();
+    await db
+      .insert(alertDeliveries)
+      .values(channels.map((c) => ({ channelId: c.id, eventType, title, body, nextAttemptAt })));
   }
 }
