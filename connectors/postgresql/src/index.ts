@@ -1,38 +1,131 @@
 import { spawn } from "node:child_process";
-import { ConnectorError, registerConnector, type Connector } from "@openlifeboat/connector-sdk";
+import { randomUUID } from "node:crypto";
+import { ConnectorError, registerConnector, type Connector, type DrillCheck } from "@openlifeboat/connector-sdk";
 
-function runPgDump(connectionUrl: string): Promise<Buffer> {
+/**
+ * Converts a connection URL to libpq environment variables. Command-line arguments are visible to
+ * every local user, so the password must never be one of them.
+ */
+export function connectionEnv(connectionUrl: string): Record<string, string> {
+  let url: URL;
+  try {
+    url = new URL(connectionUrl);
+  } catch {
+    throw new ConnectorError("The connection URL is not valid", "validation");
+  }
+  if (!["postgres:", "postgresql:"].includes(url.protocol)) {
+    throw new ConnectorError("A postgres:// or postgresql:// URL is required", "validation");
+  }
+  const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  if (!url.hostname || !database) throw new ConnectorError("The connection URL needs a host and a database", "validation");
+  const env: Record<string, string> = {
+    PGHOST: url.hostname.replace(/^\[|\]$/g, ""),
+    PGPORT: url.port || "5432",
+    PGDATABASE: database,
+    PGCONNECT_TIMEOUT: "15",
+  };
+  if (url.username) env.PGUSER = decodeURIComponent(url.username);
+  if (url.password) env.PGPASSWORD = decodeURIComponent(url.password);
+  for (const [param, name] of [
+    ["sslmode", "PGSSLMODE"],
+    ["sslrootcert", "PGSSLROOTCERT"],
+    ["options", "PGOPTIONS"],
+  ]) {
+    const value = url.searchParams.get(param);
+    if (value) env[name] = value;
+  }
+  return env;
+}
+
+export function classifyPostgresError(stderr: string): ConnectorError {
+  const message = stderr.trim().split("\n").slice(0, 3).join(" ").slice(0, 400) || "The PostgreSQL client failed";
+  if (/password authentication failed|no password supplied|role ".*" does not exist/i.test(stderr)) {
+    return new ConnectorError(message, "auth");
+  }
+  if (/permission denied/i.test(stderr)) return new ConnectorError(message, "permission");
+  if (/database ".*" does not exist|server version mismatch|extension ".*" is not available|could not open extension control file|could not translate host name/i.test(stderr)) {
+    return new ConnectorError(message, "validation");
+  }
+  if (/connection refused|timeout expired|timed out|closed the connection|starting up|shutting down|too many clients/i.test(stderr)) {
+    return new ConnectorError(message, "transient");
+  }
+  return new ConnectorError(message, "fatal");
+}
+
+function run(command: string, args: string[], connectionUrl: string, input?: Buffer, signal?: AbortSignal): Promise<Buffer> {
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, LC_ALL: "C", ...connectionEnv(connectionUrl) };
   return new Promise((resolve, reject) => {
-    const child = spawn("pg_dump", ["--no-owner", "--no-acl", "--format=plain", connectionUrl], {
-      env: process.env,
+    const child = spawn(command, args, { env, signal, stdio: ["pipe", "pipe", "pipe"] });
+    const out: Buffer[] = [];
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString("utf8")).slice(0, 20_000);
     });
-    const chunks: Buffer[] = [];
-    const errors: Buffer[] = [];
-    child.stdout.on("data", (c) => chunks.push(Buffer.from(c)));
-    child.stderr.on("data", (c) => errors.push(Buffer.from(c)));
-    child.on("error", (err) => reject(new ConnectorError(err.message, "fatal")));
-    child.on("close", (code) => {
-      if (code !== 0) {
-        reject(new ConnectorError(Buffer.concat(errors).toString("utf8") || "pg_dump failed", "fatal"));
-        return;
-      }
-      resolve(Buffer.concat(chunks));
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      reject(
+        error.code === "ENOENT"
+          ? new ConnectorError(`${command} is not installed on this host`, "fatal")
+          : new ConnectorError(error.message, "fatal"),
+      );
     });
+    child.on("close", (code) => (code === 0 ? resolve(Buffer.concat(out)) : reject(classifyPostgresError(stderr))));
+    // The client may exit before reading everything; its exit code already reports why.
+    child.stdin.on("error", () => {});
+    child.stdin.end(input);
   });
 }
 
+/**
+ * pg_dump 17 and later start every dump with a setting that older servers reject, which would make
+ * a backup of an older server impossible to restore. The value is the default, so it can go.
+ * Only the header is searched: the same text further down would be user data.
+ */
+export function portableDump(dump: Buffer): Buffer {
+  const line = Buffer.from("\nSET transaction_timeout = 0;\n");
+  const at = dump.subarray(0, 2_000).indexOf(line);
+  return at === -1 ? dump : Buffer.concat([dump.subarray(0, at), dump.subarray(at + line.length - 1)]);
+}
+
+/** Rows per table in a plain-format dump, taken from its COPY blocks. Names are quoted as in SQL. */
+export function dumpedRowCounts(dump: Buffer): Map<string, number> {
+  const counts = new Map<string, number>();
+  let table: string | null = null;
+  let rows = 0;
+  for (let start = 0; start < dump.length; ) {
+    let end = dump.indexOf(10, start);
+    if (end === -1) end = dump.length;
+    if (table !== null) {
+      if (end - start === 2 && dump[start] === 92 && dump[start + 1] === 46) {
+        counts.set(table, rows);
+        table = null;
+      } else rows += 1;
+    } else if (dump[start] === 67 && dump.subarray(start, start + 5).toString() === "COPY ") {
+      const match = /^COPY ((?:"(?:[^"]|"")+"|[^\s."]+)\.(?:"(?:[^"]|"")+"|[^\s."]+)) (?:\(.*\) )?FROM stdin;$/.exec(
+        dump.subarray(start, end).toString("utf8"),
+      );
+      if (match) {
+        table = match[1]!;
+        rows = 0;
+      }
+    }
+    start = end + 1;
+  }
+  return counts;
+}
+
+function drillServer(): string | undefined {
+  return process.env.OPENLIFEBOAT_DRILL_DATABASE_URL || undefined;
+}
+
+const PSQL = ["--no-psqlrc", "--no-password", "--quiet", "--set=ON_ERROR_STOP=1"];
+
 export const postgresqlConnector: Connector = {
   id: "postgresql",
-  version: "0.1.0",
+  version: "0.3.0",
   displayName: "PostgreSQL",
   configSchema: {
     fields: [
-      {
-        name: "databaseUrl",
-        type: "string",
-        required: false,
-        description: "Optional override; secret usually holds the connection URL",
-      },
       {
         name: "connectionUrl",
         type: "secret",
@@ -51,79 +144,97 @@ export const postgresqlConnector: Connector = {
         restore: true,
         limitations: [
           "Uses pg_dump logical export (plain SQL)",
-          "Roles, tablespaces, and some extension state may not restore fully",
-          "Large objects and cross-version restores need operator validation",
+          "The dump is held in worker memory, so very large databases are not suitable yet",
+          "Roles, tablespaces, ownership and grants are not included",
+          "Restore needs an empty destination database; existing objects are never replaced",
+          "Extensions and cross-version restores need operator validation",
         ],
       },
     ];
   },
-  async validateConnection(config, secret) {
-    const url = secret || String(config.databaseUrl ?? "");
-    if (!url.startsWith("postgres")) {
-      return { ok: false, message: "A postgres:// or postgresql:// URL is required" };
+  async validateConnection(_config, secret) {
+    try {
+      await run("psql", [...PSQL, "--command=select 1"], secret);
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof ConnectorError) return { ok: false, message: error.message };
+      throw error;
     }
-    return { ok: true };
   },
-  async enumerateResources(config, secret) {
-    const url = new URL(secret || String(config.databaseUrl ?? "postgresql://localhost/db"));
-    const dbName = url.pathname.replace(/^\//, "") || "database";
-    return [{ type: "database", id: dbName, name: dbName }];
+  async enumerateResources(_config, secret) {
+    const name = connectionEnv(secret).PGDATABASE;
+    return [{ type: "database", id: name, name }];
   },
   async backup(config, secret, ctx) {
+    const [database] = await this.enumerateResources(config, secret, ctx.resourceScope);
     await ctx.reportProgress("pg_dump");
-    const url = secret || String(config.databaseUrl ?? "");
-    const dump = await runPgDump(url);
-    const resources = await this.enumerateResources(config, secret, ctx.resourceScope);
-    await ctx.writeArtifact({
-      relativePath: "dump.sql",
-      data: dump,
-      contentType: "application/sql",
-    });
-    return { resources, completionStatus: "complete" };
+    const dump = await run("pg_dump", ["--no-owner", "--no-acl", "--no-password", "--format=plain"], secret, undefined, ctx.signal);
+    await ctx.writeArtifact({ relativePath: "dump.sql", data: dump, contentType: "application/sql" });
+    return { resources: [{ ...database, artifactPath: "dump.sql" }], completionStatus: "complete" };
   },
   async previewRestore(_config, _secret, resources, destination) {
+    const blockers: string[] = [];
+    if (!destination.connectionUrl) blockers.push("destination.connectionUrl is required");
+    else {
+      try {
+        connectionEnv(String(destination.connectionUrl));
+      } catch (error) {
+        blockers.push(`destination.connectionUrl: ${error instanceof Error ? error.message : "invalid"}`);
+      }
+    }
+    if (destination.overwrite) blockers.push("Overwriting is not supported. Restore into an empty database");
     return {
-      supported: resources.filter((r) => r.type === "database"),
-      unsupported: resources.filter((r) => r.type !== "database").map((r) => ({ ...r, reason: "Unsupported" })),
+      supported: resources,
+      unsupported: [],
       warnings: [
-        "Restore executes SQL against the destination URL",
-        destination.overwrite ? "Overwrite mode can be destructive" : "Non-overwrite restore may fail on existing objects",
+        "Runs the backed-up SQL against the destination database",
+        "Runs in one transaction: if any object already exists, nothing is changed",
       ],
-      destructive: Boolean(destination.overwrite),
+      blockers,
+      destructive: false,
     };
   },
   async restore(_config, _secret, ctx, resources) {
-    const dump = await ctx.readArtifact("dump.sql");
     const destinationUrl = String(ctx.destination.connectionUrl ?? "");
-    if (!destinationUrl) {
-      return {
-        succeeded: [],
-        failed: resources.map((r) => ({ ...r, error: "destination.connectionUrl required" })),
-        skipped: [],
-        validationStatus: "failed",
-      };
-    }
+    const dump = portableDump(await ctx.readArtifact("dump.sql"));
+    await run("psql", [...PSQL, "--single-transaction", "--output=/dev/null"], destinationUrl, dump);
+    // psql confirms that every statement ran. It does not compare the data, so this is not "passed".
+    return { succeeded: resources, failed: [], skipped: [], validationStatus: "unknown" };
+  },
+  drillBlocker() {
+    return drillServer() ? null : "Set OPENLIFEBOAT_DRILL_DATABASE_URL to a disposable PostgreSQL server to run drills";
+  },
+  async drill(ctx) {
+    const server = drillServer();
+    if (!server) throw new ConnectorError("No drill server is configured", "validation");
+    const dump = portableDump(await ctx.readArtifact("dump.sql"));
+    const expected = [...dumpedRowCounts(dump)];
+    const name = `olb_drill_${randomUUID().replaceAll("-", "")}`;
+    const target = new URL(server);
+    target.pathname = `/${name}`;
 
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn("psql", [destinationUrl, "-v", "ON_ERROR_STOP=1"], { env: process.env });
-      child.stdin.write(dump);
-      child.stdin.end();
-      let stderr = "";
-      child.stderr.on("data", (c) => {
-        stderr += String(c);
-      });
-      child.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new ConnectorError(stderr || "psql restore failed", "fatal"));
-      });
+    await run("psql", [...PSQL, `--command=create database ${name} template template0`], server).catch((error: Error) => {
+      // A problem of the drill server says nothing about the backup.
+      throw new ConnectorError(`The drill server is not usable: ${error.message}`, "transient");
     });
-
-    return {
-      succeeded: resources,
-      failed: [],
-      skipped: [],
-      validationStatus: "passed",
-    };
+    try {
+      await run("psql", [...PSQL, "--single-transaction", "--output=/dev/null"], target.toString(), dump);
+      const checks: DrillCheck[] = [{ name: "restore", ok: true, detail: "Every statement of the backup ran" }];
+      if (expected.length) {
+        const sql = expected.map(([table], i) => `select ${i}, count(*) from only ${table};`).join("\n");
+        const out = await run("psql", [...PSQL, "--tuples-only", "--no-align"], target.toString(), Buffer.from(sql));
+        const actual = new Map(out.toString().trim().split("\n").map((l) => l.split("|") as [string, string]));
+        expected.forEach(([table, rows], i) => {
+          const found = Number(actual.get(String(i)));
+          checks.push({ name: table, ok: found === rows, detail: `${found} of ${rows} rows` });
+        });
+      }
+      return checks;
+    } finally {
+      await run("psql", [...PSQL, `--command=drop database if exists ${name} with (force)`], server).catch(() => {
+        // The result of the drill matters more than a leftover database on a disposable server.
+      });
+    }
   },
 };
 

@@ -1,0 +1,27 @@
+{
+  "name": "@openlifeboat/tests-integration",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "build": "echo 'no build'",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "echo 'lint ok'"
+  },
+  "dependencies": {
+    "@openlifeboat/api": "workspace:*",
+    "@openlifeboat/connector-fixture": "workspace:*",
+    "@openlifeboat/connector-postgresql": "workspace:*",
+    "@openlifeboat/connector-sdk": "workspace:*",
+    "@openlifeboat/core": "workspace:*",
+    "@openlifeboat/crypto": "workspace:*",
+    "@openlifeboat/db": "workspace:*",
+    "@openlifeboat/storage": "workspace:*",
+    "drizzle-orm": "^0.45.2",
+    "postgres": "^3.4.5"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

@@ -28,3 +28,7 @@ export function badRequest(code: string, message: string): ApiError {
 export function unauthorized(message = "Authentication required"): ApiError {
   return new ApiError("UNAUTHORIZED", message, 401);
 }
+
+export function conflict(code: string, message: string): ApiError {
+  return new ApiError(code, message, 409);
+}

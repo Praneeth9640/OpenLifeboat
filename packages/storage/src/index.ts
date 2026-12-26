@@ -8,8 +8,9 @@ import {
   S3Client,
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
-import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { dirname, resolve as resolvePath, sep } from "node:path";
 import { Readable } from "node:stream";
 import { sha256Hex } from "@openlifeboat/crypto";
 
@@ -18,6 +19,14 @@ export type ObjectMeta = {
   size?: number;
   etag?: string;
 };
+
+/** The object does not exist, as opposed to storage being unreachable. */
+export class ObjectNotFoundError extends Error {
+  constructor(key: string) {
+    super(`Object not found: ${key}`);
+    this.name = "ObjectNotFoundError";
+  }
+}
 
 export interface ObjectStorage {
   ensureBucket(): Promise<void>;
@@ -87,7 +96,9 @@ export function createS3Storage(config: S3StorageConfig): ObjectStorage {
     },
 
     async getObject(key) {
-      const res = await client.send(new GetObjectCommand({ Bucket: config.bucket, Key: key }));
+      const res = await client.send(new GetObjectCommand({ Bucket: config.bucket, Key: key })).catch((error: Error) => {
+        throw error.name === "NoSuchKey" ? new ObjectNotFoundError(key) : error;
+      });
       if (!res.Body) return Buffer.alloc(0);
       const bytes = await res.Body.transformToByteArray();
       return Buffer.from(bytes);
@@ -98,17 +109,16 @@ export function createS3Storage(config: S3StorageConfig): ObjectStorage {
     },
 
     async listObjects(prefix) {
-      const res = await client.send(
-        new ListObjectsV2Command({
-          Bucket: config.bucket,
-          Prefix: prefix,
-        }),
-      );
-      return (res.Contents ?? []).map((o) => ({
-        key: o.Key ?? "",
-        size: o.Size,
-        etag: o.ETag,
-      }));
+      const results: ObjectMeta[] = [];
+      let token: string | undefined;
+      do {
+        const res = await client.send(
+          new ListObjectsV2Command({ Bucket: config.bucket, Prefix: prefix, ContinuationToken: token }),
+        );
+        for (const o of res.Contents ?? []) results.push({ key: o.Key ?? "", size: o.Size, etag: o.ETag });
+        token = res.IsTruncated ? res.NextContinuationToken : undefined;
+      } while (token);
+      return results;
     },
 
     async healthCheck() {
@@ -134,7 +144,7 @@ export function createMemoryStorage(): ObjectStorage & { store: Map<string, Buff
     },
     async getObject(key) {
       const value = store.get(key);
-      if (!value) throw new Error(`Object not found: ${key}`);
+      if (!value) throw new ObjectNotFoundError(key);
       return value;
     },
     async deleteObject(key) {
@@ -160,9 +170,11 @@ async function collectStream(stream: Readable): Promise<Buffer[]> {
 }
 
 export function createFilesystemStorage(rootDir = process.env.LOCAL_STORAGE_DIR ?? "./tmp/object-storage"): ObjectStorage {
-  async function resolve(key: string) {
-    const full = join(rootDir, key);
-    await mkdir(dirname(full), { recursive: true });
+  const root = resolvePath(rootDir);
+
+  function resolve(key: string) {
+    const full = resolvePath(root, key);
+    if (!full.startsWith(root + sep)) throw new Error("Storage key escapes the storage directory");
     return full;
   }
 
@@ -172,18 +184,24 @@ export function createFilesystemStorage(rootDir = process.env.LOCAL_STORAGE_DIR 
     },
     async putObject(key, body) {
       const buffer = Buffer.isBuffer(body) ? body : Buffer.concat(await collectStream(body));
-      const full = await resolve(key);
-      await writeFile(full, buffer);
+      const full = resolve(key);
+      await mkdir(dirname(full), { recursive: true });
+      // Write then rename, so a crash cannot leave a truncated object under its final name.
+      const temp = `${full}.${randomUUID()}.partial`;
+      await writeFile(temp, buffer);
+      await rename(temp, full);
       return { sizeBytes: buffer.length, checksum: sha256Hex(buffer) };
     },
     async getObject(key) {
-      return readFile(await resolve(key));
+      return readFile(resolve(key)).catch((error: NodeJS.ErrnoException) => {
+        throw error.code === "ENOENT" ? new ObjectNotFoundError(key) : error;
+      });
     },
     async deleteObject(key) {
       try {
-        await unlink(await resolve(key));
-      } catch {
-        // ignore missing
+        await unlink(resolve(key));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     },
     async listObjects(prefix) {
@@ -196,14 +214,14 @@ export function createFilesystemStorage(rootDir = process.env.LOCAL_STORAGE_DIR 
           return;
         }
         for (const entry of entries) {
-          const full = join(dir, entry);
+          const full = resolvePath(dir, entry);
           const key = rel ? `${rel}/${entry}` : entry;
           const info = await stat(full);
           if (info.isDirectory()) await walk(full, key);
           else if (key.startsWith(prefix)) results.push({ key, size: info.size });
         }
       }
-      await walk(rootDir);
+      await walk(root);
       return results;
     },
     async healthCheck() {

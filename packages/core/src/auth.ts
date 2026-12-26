@@ -2,6 +2,7 @@ import argon2 from "argon2";
 import { and, eq, gt } from "drizzle-orm";
 import { createDb, memberships, organizations, sessions, users, type Database } from "@openlifeboat/db";
 import { randomToken, sha256Hex } from "@openlifeboat/crypto";
+import { recordAudit } from "./audit.js";
 import type { Role } from "./rbac.js";
 
 export type AuthUser = {
@@ -22,12 +23,46 @@ export async function verifyPassword(hash: string, password: string): Promise<bo
   return argon2.verify(hash, password);
 }
 
+const DEFAULT_BOOTSTRAP_PASSWORD = "ChangeMeNow!";
+export const MIN_PASSWORD_LENGTH = 12;
+
+/** Operator-run account recovery: sets a new password and ends every session of the account. */
+export async function resetPassword(db: Database, email: string, newPassword: string): Promise<boolean> {
+  if (newPassword.length < MIN_PASSWORD_LENGTH) {
+    throw new Error(`The new password must have at least ${MIN_PASSWORD_LENGTH} characters`);
+  }
+  const passwordHash = await hashPassword(newPassword);
+  return db.transaction(async (tx) => {
+    const [user] = await tx
+      .update(users)
+      .set({ passwordHash })
+      .where(eq(users.email, email.trim().toLowerCase()))
+      .returning({ id: users.id });
+    if (!user) return false;
+    await tx.delete(sessions).where(eq(sessions.userId, user.id));
+    const orgs = await tx.select().from(memberships).where(eq(memberships.userId, user.id));
+    for (const org of orgs) {
+      await recordAudit(tx, {
+        organizationId: org.organizationId,
+        action: "user.password_reset",
+        target: user.id,
+        outcome: "success",
+        metadata: { via: "operator_cli" },
+      });
+    }
+    return true;
+  });
+}
+
 export async function bootstrapIfNeeded(db: Database = createDb()): Promise<void> {
   const existing = await db.select({ id: users.id }).from(users).limit(1);
   if (existing.length > 0) return;
 
-  const email = process.env.BOOTSTRAP_EMAIL ?? "admin@example.com";
-  const password = process.env.BOOTSTRAP_PASSWORD ?? "ChangeMeNow!";
+  const email = (process.env.BOOTSTRAP_EMAIL ?? "admin@example.com").trim().toLowerCase();
+  const password = process.env.BOOTSTRAP_PASSWORD ?? DEFAULT_BOOTSTRAP_PASSWORD;
+  if (process.env.NODE_ENV === "production" && password === DEFAULT_BOOTSTRAP_PASSWORD) {
+    throw new Error("Set BOOTSTRAP_PASSWORD to a private value before the first production start");
+  }
   const orgName = process.env.BOOTSTRAP_ORG_NAME ?? "OpenLifeboat";
   const slug = orgName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "") || "openlifeboat";
 
@@ -62,7 +97,7 @@ export async function signIn(
   password: string,
   db: Database = createDb(),
 ): Promise<{ token: string; user: AuthUser } | null> {
-  const [row] = await db.select().from(users).where(eq(users.email, email.toLowerCase())).limit(1);
+  const [row] = await db.select().from(users).where(and(eq(users.email, email.trim().toLowerCase()), eq(users.status, "active"))).limit(1);
   if (!row) return null;
   const ok = await verifyPassword(row.passwordHash, password);
   if (!ok) return null;
@@ -128,7 +163,7 @@ export async function resolveSession(token: string, db: Database = createDb()): 
     .from(users)
     .innerJoin(memberships, eq(memberships.userId, users.id))
     .innerJoin(organizations, eq(organizations.id, memberships.organizationId))
-    .where(and(eq(users.id, session.userId), eq(memberships.status, "active")))
+    .where(and(eq(users.id, session.userId), eq(users.status, "active"), eq(memberships.status, "active")))
     .limit(1);
 
   if (!row) return null;

@@ -24,8 +24,9 @@ We aim to acknowledge reports within 7 days and provide a remediation timeline a
 
 ## Security expectations for operators
 
-- Provide a strong `OPENLIFEBOAT_ENCRYPTION_KEY` and back it up offline. Key loss may make encrypted secrets and artifacts unrecoverable.
+- Provide a strong `OPENLIFEBOAT_ENCRYPTION_KEY` and back it up offline. Key loss makes stored integration secrets unrecoverable.
 - Use TLS in production.
 - Restrict network access to PostgreSQL, Redis, and object storage.
-- Rotate integration credentials and session secrets regularly.
+- Rotate integration credentials regularly.
+- Use storage with encryption at rest: OpenLifeboat does not encrypt backup artifacts yet.
 - Treat community connectors as untrusted until reviewed.

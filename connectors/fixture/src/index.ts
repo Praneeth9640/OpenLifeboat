@@ -1,14 +1,28 @@
-import type { Connector, ResourceRef } from "@openlifeboat/connector-sdk";
-import { registerConnector } from "@openlifeboat/connector-sdk";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { registerConnector, type Connector } from "@openlifeboat/connector-sdk";
+
+export function restoreDirectory(): string {
+  return resolve(process.env.OPENLIFEBOAT_RESTORE_DIR ?? join(tmpdir(), "openlifeboat-restores"));
+}
+
+/** Resolves a user-supplied file name inside the restore directory, or returns null if it leaves it. */
+export function resolveRestorePath(path: unknown): string | null {
+  const name = path === undefined || path === "" ? "demo.txt" : String(path);
+  const root = restoreDirectory();
+  const full = resolve(root, name);
+  return isAbsolute(name) || !full.startsWith(root + sep) ? null : full;
+}
 
 export const fixtureConnector: Connector = {
   id: "fixture",
-  version: "0.1.0",
+  version: "0.3.0",
   displayName: "Fixture Demo",
   configSchema: {
     fields: [
       { name: "seed", type: "string", required: false, description: "Optional seed content" },
-      { name: "token", type: "secret", required: true, description: "Demo secret" },
+      { name: "token", type: "secret", required: true, description: "Demo secret (any value)" },
     ],
   },
   getCapabilities() {
@@ -19,7 +33,7 @@ export const fixtureConnector: Connector = {
         export: true,
         verify: true,
         restore: true,
-        limitations: ["Demo only; stores synthetic content"],
+        limitations: ["Demo only; stores synthetic content", "Restores only into the worker's restore directory"],
       },
     ];
   },
@@ -31,41 +45,60 @@ export const fixtureConnector: Connector = {
     return [{ type: "file", id: "demo", name: "demo.txt" }];
   },
   async backup(config, _secret, ctx) {
-    await ctx.reportProgress("enumerating");
-    const content = String(config.seed ?? "hello-openlifeboat");
-    const resources: ResourceRef[] = [{ type: "file", id: "demo", name: "demo.txt" }];
     await ctx.reportProgress("writing");
     await ctx.writeArtifact({
       relativePath: "demo.txt",
-      data: Buffer.from(content, "utf8"),
+      data: Buffer.from(String(config.seed ?? "hello-openlifeboat"), "utf8"),
       contentType: "text/plain",
     });
-    await ctx.writeArtifact({
-      relativePath: "meta.json",
-      data: Buffer.from(JSON.stringify({ resources }, null, 2), "utf8"),
-      contentType: "application/json",
-    });
-    return { resources, completionStatus: "complete" };
+    return {
+      resources: [{ type: "file", id: "demo", name: "demo.txt", artifactPath: "demo.txt" }],
+      completionStatus: "complete",
+    };
   },
   async previewRestore(_config, _secret, resources, destination) {
     return {
-      supported: resources.filter((r) => r.type === "file"),
-      unsupported: resources.filter((r) => r.type !== "file").map((r) => ({ ...r, reason: "Unsupported type" })),
-      warnings: destination.overwrite ? ["Overwrite enabled"] : [],
+      supported: resources,
+      unsupported: [],
+      warnings: destination.overwrite
+        ? ["An existing file at the destination will be replaced"]
+        : ["The restore fails if the destination file already exists"],
+      blockers: resolveRestorePath(destination.path)
+        ? []
+        : ["destination.path must be a relative path inside the restore directory"],
       destructive: Boolean(destination.overwrite),
     };
   },
   async restore(_config, _secret, ctx, resources) {
+    const path = resolveRestorePath(ctx.destination.path);
+    if (!path) throw new Error("destination.path must be a relative path inside the restore directory");
     const data = await ctx.readArtifact("demo.txt");
-    const restoredPath = String(ctx.destination.path ?? "/tmp/openlifeboat-restore-demo.txt");
-    const { writeFile } = await import("node:fs/promises");
-    await writeFile(restoredPath, data);
-    return {
-      succeeded: resources.filter((r) => r.type === "file"),
-      failed: [],
-      skipped: resources.filter((r) => r.type !== "file").map((r) => ({ ...r, reason: "Unsupported" })),
-      validationStatus: "passed",
-    };
+    await mkdir(dirname(path), { recursive: true });
+    try {
+      await writeFile(path, data, { flag: ctx.destination.overwrite ? "w" : "wx" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      return {
+        succeeded: [],
+        failed: resources.map((r) => ({ ...r, error: "The destination file already exists" })),
+        skipped: [],
+        validationStatus: "unknown",
+      };
+    }
+    const matches = (await readFile(path)).equals(data);
+    return { succeeded: resources, failed: [], skipped: [], validationStatus: matches ? "passed" : "failed" };
+  },
+  async drill(ctx) {
+    const data = await ctx.readArtifact("demo.txt");
+    const folder = await mkdtemp(join(tmpdir(), "olb-drill-"));
+    try {
+      const path = join(folder, "demo.txt");
+      await writeFile(path, data);
+      const ok = (await readFile(path)).equals(data);
+      return [{ name: "demo.txt", ok, detail: `${data.length} bytes restored and compared` }];
+    } finally {
+      await rm(folder, { recursive: true, force: true });
+    }
   },
 };
 

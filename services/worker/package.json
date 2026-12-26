@@ -1,6 +1,6 @@
 {
   "name": "@openlifeboat/worker",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -17,6 +17,7 @@
     "@openlifeboat/core": "workspace:*",
     "@openlifeboat/db": "workspace:*",
     "@openlifeboat/observability": "workspace:*",
+    "@openlifeboat/queue": "workspace:*",
     "@openlifeboat/storage": "workspace:*",
     "bullmq": "^5.41.0",
     "ioredis": "^5.5.0"

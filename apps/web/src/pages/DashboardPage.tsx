@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { StatusBadge } from "../ui";
 
 type Setup = {
   checklist: Array<{ id: string; label: string; done: boolean }>;
@@ -13,18 +14,19 @@ export function DashboardPage() {
   const [setup, setSetup] = useState<Setup | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     void (async () => {
       const [s, j, n] = await Promise.all([
         api<{ checklist: Setup["checklist"]; organization: Setup["organization"] }>("/api/v1/setup"),
-        api<{ jobs: Job[] }>("/api/v1/backup-jobs"),
+        api<{ jobs: Job[] }>("/api/v1/backup-jobs?limit=5"),
         api<{ notifications: Notification[] }>("/api/v1/notifications"),
       ]);
       setSetup(s);
-      setJobs(j.jobs.slice(0, 5));
+      setJobs(j.jobs);
       setNotifications(n.notifications.slice(0, 5));
-    })();
+    })().catch((e: Error) => setError(e.message));
   }, []);
 
   return (
@@ -33,6 +35,11 @@ export function DashboardPage() {
         <h1>Dashboard</h1>
         <p>Monitor backups, verification, and recovery readiness for {setup?.organization.name ?? "your organization"}.</p>
       </div>
+      {error ? (
+        <div role="alert" className="status bad">
+          {error}
+        </div>
+      ) : null}
       <div className="grid two">
         <section className="panel">
           <h2>Setup checklist</h2>
@@ -72,9 +79,7 @@ export function DashboardPage() {
               <tr key={job.id}>
                 <td>{job.id.slice(0, 8)}</td>
                 <td>
-                  <span className={`status ${job.status.includes("fail") ? "bad" : job.status.includes("success") ? "ok" : "warn"}`}>
-                    {job.status}
-                  </span>
+                  <StatusBadge value={job.status} />
                 </td>
                 <td>{new Date(job.createdAt).toLocaleString()}</td>
               </tr>

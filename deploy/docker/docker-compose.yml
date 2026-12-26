@@ -1,3 +1,20 @@
+# Everything is published on 127.0.0.1 only. For access from other machines, put a TLS proxy in
+# front of `web` and read docs/OPERATIONS.md first.
+x-app-env: &app-env
+  DATABASE_URL: postgresql://openlifeboat:openlifeboat@postgres:5432/openlifeboat
+  REDIS_URL: redis://redis:6379
+  STORAGE_DRIVER: ${STORAGE_DRIVER:-fs}
+  LOCAL_STORAGE_DIR: /data/object-storage
+  OPENLIFEBOAT_RESTORE_DIR: /data/restores
+  OPENLIFEBOAT_DRILL_DATABASE_URL: postgresql://postgres:drill@drill-postgres:5432/postgres
+  S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+
+x-app-depends: &app-depends
+  migrate:
+    condition: service_completed_successfully
+  redis:
+    condition: service_healthy
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -6,7 +23,7 @@ services:
       POSTGRES_PASSWORD: openlifeboat
       POSTGRES_DB: openlifeboat
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -18,12 +35,22 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # Throwaway server for recovery drills. It runs SQL from backups, so it shares a network with the
+  # worker only, has no route out, and keeps nothing worth protecting.
+  drill-postgres:
+    image: postgres:17-bookworm
+    command: ["postgres", "-c", "fsync=off", "-c", "full_page_writes=off"]
+    environment:
+      POSTGRES_PASSWORD: drill
+    networks: [drill]
+    restart: unless-stopped
 
   # Optional S3-compatible storage. Local/dev can use STORAGE_DRIVER=fs instead.
   minio:
@@ -34,8 +61,8 @@ services:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - miniodata:/data
     healthcheck:
@@ -44,51 +71,80 @@ services:
       timeout: 5s
       retries: 10
 
-  api:
+  migrate:
     build:
       context: ../..
-      dockerfile: deploy/docker/Dockerfile.api
-    env_file:
-      - ../../.env
-    environment:
-      DATABASE_URL: postgresql://openlifeboat:openlifeboat@postgres:5432/openlifeboat
-      REDIS_URL: redis://redis:6379
-      STORAGE_DRIVER: fs
-      LOCAL_STORAGE_DIR: /data/object-storage
-      S3_ENDPOINT: http://minio:9000
-      API_HOST: 0.0.0.0
-      API_PORT: 3001
-      WEB_ORIGIN: http://localhost:5173
-    ports:
-      - "3001:3001"
-    volumes:
-      - objectdata:/data/object-storage
+      dockerfile: deploy/docker/Dockerfile.app
+    image: openlifeboat
+    command: ["node", "packages/db/dist/migrate.js"]
+    environment: *app-env
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
 
-  worker:
-    build:
-      context: ../..
-      dockerfile: deploy/docker/Dockerfile.worker
+  api:
+    image: openlifeboat
     env_file:
       - ../../.env
     environment:
-      DATABASE_URL: postgresql://openlifeboat:openlifeboat@postgres:5432/openlifeboat
-      REDIS_URL: redis://redis:6379
-      STORAGE_DRIVER: fs
-      LOCAL_STORAGE_DIR: /data/object-storage
+      <<: *app-env
+      API_HOST: 0.0.0.0
+      API_PORT: 3001
+      WEB_ORIGIN: http://localhost:${WEB_PORT:-8080}
+      TRUST_PROXY: "true"
+    ports:
+      - "127.0.0.1:${API_PORT:-3001}:3001"
     volumes:
       - objectdata:/data/object-storage
+    depends_on: *app-depends
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3001/api/v1/ready').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  worker:
+    image: openlifeboat
+    command: ["node", "services/worker/dist/index.js"]
+    env_file:
+      - ../../.env
+    environment: *app-env
+    volumes:
+      - objectdata:/data/object-storage
+      - restoredata:/data/restores
+    networks: [default, drill]
+    depends_on: *app-depends
+    restart: unless-stopped
+    stop_grace_period: 1m
+
+  scheduler:
+    image: openlifeboat
+    command: ["node", "services/scheduler/dist/index.js"]
+    env_file:
+      - ../../.env
+    environment: *app-env
+    depends_on: *app-depends
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.web
+    image: openlifeboat-web
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:80"
     depends_on:
-      postgres:
+      api:
         condition: service_healthy
-      redis:
-        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  drill:
+    internal: true
 
 volumes:
   pgdata:
   miniodata:
   objectdata:
+  restoredata:
