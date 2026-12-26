@@ -9,6 +9,7 @@ export type User = {
   organizationName: string;
   role: string;
   canRestore: boolean;
+  mustChangePassword: boolean;
 };
 
 type AuthState = {

@@ -13,7 +13,8 @@
 
 ## Limitations
 
-- Git LFS files and submodule contents are not included, and a repository can be at most 1 GiB
+- Git LFS files and submodule contents are not included. The worker needs disk space for one
+  repository at a time
 - Issues, pull requests, Actions artifacts, Wiki, Packages, and organization settings are **not** backed up in MVP
 - **Nothing is pushed back to GitHub.** Download `repository.bundle` under Recovery, then run `git clone repository.bundle`
 - An unreadable repository makes the backup partial and is named in the manifest

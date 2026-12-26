@@ -1,11 +1,9 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConnectorError } from "@openlifeboat/connector-sdk";
-
-/** A bundle is held in memory while it is stored, so its size needs a limit. */
-export const MAX_BUNDLE_BYTES = 1024 ** 3;
 
 export type Refs = Record<string, string>;
 
@@ -64,13 +62,17 @@ async function readRefs(repo: string): Promise<Refs> {
   return Object.fromEntries(out.split("\n").filter(Boolean).map((line) => line.split(" ") as [string, string]));
 }
 
-/** Packs every branch and tag, with full history, into one file. Returns null for an empty repository. */
+/**
+ * Packs every branch and tag, with full history, into one file and passes it to `store`. The file is
+ * deleted afterwards. Returns false for an empty repository.
+ */
 export async function bundleRepository(
   url: string,
   defaultBranch: string | undefined,
+  store: (bundle: AsyncIterable<Buffer>, refs: Refs) => Promise<void>,
   token?: string,
   signal?: AbortSignal,
-): Promise<{ bundle: Buffer; refs: Refs } | null> {
+): Promise<boolean> {
   return inTempFolder(async (folder) => {
     const repo = join(folder, "repo.git");
     await git(["init", "--quiet", "--bare", repo], { cwd: folder, signal });
@@ -80,21 +82,19 @@ export async function bundleRepository(
       signal,
     });
     const refs = await readRefs(repo);
-    if (!Object.keys(refs).length) return null;
+    if (!Object.keys(refs).length) return false;
     // With HEAD in the bundle, a plain `git clone` of it checks out the default branch.
     const head = `refs/heads/${defaultBranch}`;
     if (refs[head]) await git(["symbolic-ref", "HEAD", head], { cwd: repo });
     const file = join(folder, "repository.bundle");
     await git(["bundle", "create", "--quiet", file, "--all", ...(refs[head] ? ["HEAD"] : [])], { cwd: repo, signal });
-    if ((await stat(file)).size > MAX_BUNDLE_BYTES) {
-      throw new ConnectorError("The repository is larger than the 1 GiB limit", "validation");
-    }
-    return { bundle: await readFile(file), refs };
+    await store(createReadStream(file, { highWaterMark: 256 * 1024 }), refs);
+    return true;
   });
 }
 
 /** Restores a bundle into an empty repository, checks every object, and compares all branches and tags. */
-export async function testBundle(bundle: Buffer, expected: Refs): Promise<{ ok: boolean; detail: string }> {
+export async function testBundle(bundle: AsyncIterable<Uint8Array>, expected: Refs): Promise<{ ok: boolean; detail: string }> {
   return inTempFolder(async (folder) => {
     const file = join(folder, "repository.bundle");
     await writeFile(file, bundle);

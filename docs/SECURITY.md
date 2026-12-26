@@ -10,19 +10,26 @@ See root [SECURITY.md](../SECURITY.md) for disclosure process.
 - Malicious connector code
 - Key loss for `OPENLIFEBOAT_ENCRYPTION_KEY`
 
-- Uploads of oversized data that exhaust worker memory
 - Tenant boundary failures
 
 ## Not covered yet
 
-- Artifacts are not encrypted by OpenLifeboat, so anyone who can read the storage can read the backups.
+- Backups made before 0.4.0 are not encrypted.
+- Someone who can read the storage can still see the size, time and path of each backup file.
 - The encryption key cannot be rotated.
 - Connectors run inside the worker without a sandbox and can read its environment. Install only connectors you trust.
-- Someone who can write to both the database and the storage can forge a verified backup: checksums are not signed.
+- Someone who can write to both the database and the storage can replace a backup with an older one, or with an unencrypted
+  one.
+- Owners and backup admins can make the server send requests to any address, through integrations and alert channels. Only
+  the status of the answer is shown.
 
 ## Controls in this release
 
-- Encrypted integration secrets
+- Backups encrypted before they reach the storage: AES-256-GCM, a random key per file, and protection against changed,
+  reordered or cut-off files
+- Encrypted integration secrets and alert channels
+- A generated password must be replaced before anything else is allowed, and disabling a user ends their sessions
+- A damaged backup is detected before a restore is committed
 - RBAC with separate restore permission
 - Manifest checksum verification, and a second check of each artifact when it is restored or exported
 - Restore destinations encrypted, and erased when the restore ends

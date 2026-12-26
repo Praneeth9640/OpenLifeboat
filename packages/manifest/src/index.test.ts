@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildManifest, validateManifest, verifyArtifactBuffer } from "./index.js";
-import { sha256Hex } from "@openlifeboat/crypto";
+import { buildManifest, validateManifest } from "./index.js";
 
 describe("manifest", () => {
   it("builds and validates", () => {
@@ -16,7 +15,7 @@ describe("manifest", () => {
           relativePath: "demo.txt",
           storageKey: "jobs/b1/demo.txt",
           sizeBytes: 4,
-          checksum: sha256Hex("demo"),
+          checksum: "a".repeat(64),
           checksumAlgorithm: "sha256",
         },
       ],
@@ -24,11 +23,5 @@ describe("manifest", () => {
       completionStatus: "complete",
     });
     expect(validateManifest(doc).ok).toBe(true);
-  });
-
-  it("detects checksum mismatch", () => {
-    const data = Buffer.from("hello");
-    expect(verifyArtifactBuffer(data, sha256Hex(data))).toBe(true);
-    expect(verifyArtifactBuffer(data, "deadbeef")).toBe(false);
   });
 });

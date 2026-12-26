@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
+import { finished, pipeline } from "node:stream/promises";
 import { ConnectorError, registerConnector, type Connector, type DrillCheck } from "@openlifeboat/connector-sdk";
 
 /**
@@ -52,28 +54,66 @@ export function classifyPostgresError(stderr: string): ConnectorError {
   return new ConnectorError(message, "fatal");
 }
 
-function run(command: string, args: string[], connectionUrl: string, input?: Buffer, signal?: AbortSignal): Promise<Buffer> {
+type Source = AsyncIterable<Uint8Array>;
+
+function start(command: string, args: string[], connectionUrl: string, signal?: AbortSignal) {
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, LC_ALL: "C", ...connectionEnv(connectionUrl) };
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { env, signal, stdio: ["pipe", "pipe", "pipe"] });
-    const out: Buffer[] = [];
-    let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr = (stderr + chunk.toString("utf8")).slice(0, 20_000);
-    });
-    child.on("error", (error: NodeJS.ErrnoException) => {
-      reject(
-        error.code === "ENOENT"
-          ? new ConnectorError(`${command} is not installed on this host`, "fatal")
-          : new ConnectorError(error.message, "fatal"),
-      );
-    });
-    child.on("close", (code) => (code === 0 ? resolve(Buffer.concat(out)) : reject(classifyPostgresError(stderr))));
-    // The client may exit before reading everything; its exit code already reports why.
-    child.stdin.on("error", () => {});
-    child.stdin.end(input);
+  const child = spawn(command, args, { env, signal, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (stderr.length < 20_000) stderr += chunk.toString("utf8");
   });
+  // The client may exit before reading everything; its exit code already reports why.
+  child.stdin.on("error", () => {});
+  const done = new Promise<void>((resolve, reject) => {
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      reject(new ConnectorError(error.code === "ENOENT" ? `${command} is not installed on this host` : error.message, "fatal"));
+    });
+    child.on("close", (code) => (code === 0 ? resolve() : reject(classifyPostgresError(stderr))));
+  });
+  // Awaited later; until then a failure must not count as unhandled.
+  done.catch(() => {});
+  return { child, done };
+}
+
+/** Streams the output of a client. Throws at the end if the client failed, so output is never taken as complete. */
+export async function* streamOutput(command: string, args: string[], connectionUrl: string, signal?: AbortSignal): AsyncGenerator<Buffer> {
+  const { child, done } = start(command, args, connectionUrl, signal);
+  child.stdin.end();
+  try {
+    for await (const chunk of child.stdout) yield chunk as Buffer;
+    await done;
+  } finally {
+    child.kill();
+  }
+}
+
+/** Runs a client with small output. */
+async function run(command: string, args: string[], connectionUrl: string, input?: Source): Promise<Buffer> {
+  const { child, done } = start(command, args, connectionUrl);
+  const out: Buffer[] = [];
+  child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+  let inputError: { error: unknown } | undefined;
+  if (input) {
+    const guarded = async function* () {
+      try {
+        yield* input;
+      } catch (error) {
+        // Before the pipe closes: psql would take the end of its input as the end of the backup and commit.
+        child.kill("SIGKILL");
+        inputError = { error };
+        throw error;
+      }
+    };
+    await pipeline(Readable.from(guarded()), child.stdin).catch(() => {});
+  } else child.stdin.end();
+  try {
+    await done;
+  } catch (error) {
+    throw inputError ? inputError.error : error;
+  }
+  if (!child.stdout.readableEnded) await finished(child.stdout);
+  return Buffer.concat(out);
 }
 
 /**
@@ -81,37 +121,88 @@ function run(command: string, args: string[], connectionUrl: string, input?: Buf
  * a backup of an older server impossible to restore. The value is the default, so it can go.
  * Only the header is searched: the same text further down would be user data.
  */
-export function portableDump(dump: Buffer): Buffer {
+export async function* portableDump(dump: Source): AsyncGenerator<Uint8Array> {
   const line = Buffer.from("\nSET transaction_timeout = 0;\n");
-  const at = dump.subarray(0, 2_000).indexOf(line);
-  return at === -1 ? dump : Buffer.concat([dump.subarray(0, at), dump.subarray(at + line.length - 1)]);
+  let header: Buffer | null = Buffer.alloc(0);
+  const strip = (data: Buffer) => {
+    const at = data.subarray(0, 2_000).indexOf(line);
+    return at === -1 ? data : Buffer.concat([data.subarray(0, at), data.subarray(at + line.length - 1)]);
+  };
+  for await (const chunk of dump) {
+    if (!header) {
+      yield chunk;
+      continue;
+    }
+    header = Buffer.concat([header, chunk]);
+    if (header.length >= 2_000) {
+      yield strip(header);
+      header = null;
+    }
+  }
+  if (header) yield strip(header);
 }
 
-/** Rows per table in a plain-format dump, taken from its COPY blocks. Names are quoted as in SQL. */
-export function dumpedRowCounts(dump: Buffer): Map<string, number> {
-  const counts = new Map<string, number>();
-  let table: string | null = null;
-  let rows = 0;
-  for (let start = 0; start < dump.length; ) {
-    let end = dump.indexOf(10, start);
-    if (end === -1) end = dump.length;
-    if (table !== null) {
-      if (end - start === 2 && dump[start] === 92 && dump[start + 1] === 46) {
-        counts.set(table, rows);
-        table = null;
-      } else rows += 1;
-    } else if (dump[start] === 67 && dump.subarray(start, start + 5).toString() === "COPY ") {
-      const match = /^COPY ((?:"(?:[^"]|"")+"|[^\s."]+)\.(?:"(?:[^"]|"")+"|[^\s."]+)) (?:\(.*\) )?FROM stdin;$/.exec(
-        dump.subarray(start, end).toString("utf8"),
-      );
+const COPY_START = "COPY ";
+const MAX_COPY_STATEMENT = 1024 * 1024;
+
+/** Counts the rows per table in a plain-format dump while it passes through. Names are quoted as in SQL. */
+export class RowCounter {
+  readonly counts = new Map<string, number>();
+  private table: string | null = null;
+  private rows = 0;
+  /** The start of a line that continues in the next chunk, as far as it matters. */
+  private partial = Buffer.alloc(0);
+  private inLine = false;
+
+  async *watch(dump: Source): AsyncGenerator<Uint8Array> {
+    for await (const chunk of dump) {
+      this.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.length));
+      yield chunk;
+    }
+    if (this.inLine) this.line(this.partial);
+  }
+
+  private push(chunk: Buffer): void {
+    for (let start = 0; start < chunk.length; ) {
+      const end = chunk.indexOf(10, start);
+      const piece = chunk.subarray(start, end === -1 ? chunk.length : end);
+      if (end === -1) {
+        this.keep(piece);
+        this.inLine = true;
+        return;
+      }
+      if (this.inLine) {
+        this.keep(piece);
+        this.line(this.partial);
+        this.partial = Buffer.alloc(0);
+        this.inLine = false;
+      } else this.line(piece);
+      start = end + 1;
+    }
+  }
+
+  private keep(piece: Buffer): void {
+    const relevant =
+      this.table === null && (this.partial.length < COPY_START.length || this.partial.toString("latin1", 0, 5) === COPY_START);
+    // Inside a table only the end marker matters, and outside only COPY statements do.
+    const limit = this.table !== null ? 3 : relevant ? MAX_COPY_STATEMENT : COPY_START.length;
+    if (this.partial.length < limit) this.partial = Buffer.concat([this.partial, piece.subarray(0, limit - this.partial.length)]);
+  }
+
+  private line(text: Buffer): void {
+    if (this.table !== null) {
+      if (text.length === 2 && text[0] === 92 && text[1] === 46) {
+        this.counts.set(this.table, this.rows);
+        this.table = null;
+      } else this.rows += 1;
+    } else if (text[0] === 67 && text.toString("latin1", 0, 5) === COPY_START) {
+      const match = /^COPY ((?:"(?:[^"]|"")+"|[^\s."]+)\.(?:"(?:[^"]|"")+"|[^\s."]+)) (?:\(.*\) )?FROM stdin;$/.exec(text.toString("utf8"));
       if (match) {
-        table = match[1]!;
-        rows = 0;
+        this.table = match[1]!;
+        this.rows = 0;
       }
     }
-    start = end + 1;
   }
-  return counts;
 }
 
 function drillServer(): string | undefined {
@@ -122,7 +213,7 @@ const PSQL = ["--no-psqlrc", "--no-password", "--quiet", "--set=ON_ERROR_STOP=1"
 
 export const postgresqlConnector: Connector = {
   id: "postgresql",
-  version: "0.3.0",
+  version: "0.4.0",
   displayName: "PostgreSQL",
   configSchema: {
     fields: [
@@ -144,7 +235,6 @@ export const postgresqlConnector: Connector = {
         restore: true,
         limitations: [
           "Uses pg_dump logical export (plain SQL)",
-          "The dump is held in worker memory, so very large databases are not suitable yet",
           "Roles, tablespaces, ownership and grants are not included",
           "Restore needs an empty destination database; existing objects are never replaced",
           "Extensions and cross-version restores need operator validation",
@@ -168,7 +258,7 @@ export const postgresqlConnector: Connector = {
   async backup(config, secret, ctx) {
     const [database] = await this.enumerateResources(config, secret, ctx.resourceScope);
     await ctx.reportProgress("pg_dump");
-    const dump = await run("pg_dump", ["--no-owner", "--no-acl", "--no-password", "--format=plain"], secret, undefined, ctx.signal);
+    const dump = streamOutput("pg_dump", ["--no-owner", "--no-acl", "--no-password", "--format=plain"], secret, ctx.signal);
     await ctx.writeArtifact({ relativePath: "dump.sql", data: dump, contentType: "application/sql" });
     return { resources: [{ ...database, artifactPath: "dump.sql" }], completionStatus: "complete" };
   },
@@ -196,7 +286,7 @@ export const postgresqlConnector: Connector = {
   },
   async restore(_config, _secret, ctx, resources) {
     const destinationUrl = String(ctx.destination.connectionUrl ?? "");
-    const dump = portableDump(await ctx.readArtifact("dump.sql"));
+    const dump = portableDump(ctx.openArtifact("dump.sql"));
     await run("psql", [...PSQL, "--single-transaction", "--output=/dev/null"], destinationUrl, dump);
     // psql confirms that every statement ran. It does not compare the data, so this is not "passed".
     return { succeeded: resources, failed: [], skipped: [], validationStatus: "unknown" };
@@ -207,8 +297,6 @@ export const postgresqlConnector: Connector = {
   async drill(ctx) {
     const server = drillServer();
     if (!server) throw new ConnectorError("No drill server is configured", "validation");
-    const dump = portableDump(await ctx.readArtifact("dump.sql"));
-    const expected = [...dumpedRowCounts(dump)];
     const name = `olb_drill_${randomUUID().replaceAll("-", "")}`;
     const target = new URL(server);
     target.pathname = `/${name}`;
@@ -218,11 +306,14 @@ export const postgresqlConnector: Connector = {
       throw new ConnectorError(`The drill server is not usable: ${error.message}`, "transient");
     });
     try {
-      await run("psql", [...PSQL, "--single-transaction", "--output=/dev/null"], target.toString(), dump);
+      const counter = new RowCounter();
+      const dump = portableDump(ctx.openArtifact("dump.sql"));
+      await run("psql", [...PSQL, "--single-transaction", "--output=/dev/null"], target.toString(), counter.watch(dump));
+      const expected = [...counter.counts];
       const checks: DrillCheck[] = [{ name: "restore", ok: true, detail: "Every statement of the backup ran" }];
       if (expected.length) {
         const sql = expected.map(([table], i) => `select ${i}, count(*) from only ${table};`).join("\n");
-        const out = await run("psql", [...PSQL, "--tuples-only", "--no-align"], target.toString(), Buffer.from(sql));
+        const out = await run("psql", [...PSQL, "--tuples-only", "--no-align"], target.toString(), Readable.from([Buffer.from(sql)]));
         const actual = new Map(out.toString().trim().split("\n").map((l) => l.split("|") as [string, string]));
         expected.forEach(([table, rows], i) => {
           const found = Number(actual.get(String(i)));

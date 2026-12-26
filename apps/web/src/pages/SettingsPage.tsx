@@ -1,4 +1,5 @@
 import { useAuth } from "../auth";
+import { PasswordForm } from "../PasswordForm";
 
 export function SettingsPage() {
   const { user } = useAuth();
@@ -25,6 +26,10 @@ export function SettingsPage() {
             API docs at <code>/docs</code> · see repository <code>docs/</code> for architecture and connector guidance.
           </div>
         </div>
+      </section>
+      <section className="panel stack">
+        <h2>Change password</h2>
+        <PasswordForm />
       </section>
     </div>
   );

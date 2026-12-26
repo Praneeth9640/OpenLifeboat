@@ -21,11 +21,13 @@ cd OpenLifeboat
 ./scripts/start.sh
 ```
 
-The script creates a random key and password, starts everything, and prints your sign-in. Then:
+The script creates a random key and password, starts everything, and prints your sign-in. **Copy the `.env` file it creates
+to a safe place:** it holds the key that encrypts your backups, and no backup can be read without it. Then:
 
 1. **Integrations:** add your database URL or GitHub token. To look around first, choose *Fixture Demo*, which needs neither.
 2. **Backup policies:** choose a schedule and leave *Test-restore every backup* on.
-3. **Recovery:** see which backups are intact and which have been restored successfully.
+3. **Alerts:** add Slack, a webhook or email, so that you hear about a problem.
+4. **Recovery:** see which backups are intact and which have been restored successfully.
 
 Inside Docker, `localhost` in a database URL means the container. For a database on your own machine, use
 `host.docker.internal` with Docker Desktop.
@@ -49,18 +51,21 @@ OpenLifeboat therefore reports three separate facts:
 | **PostgreSQL** | Whole database with `pg_dump` | Restores into an isolated server, compares row counts per table | Into an empty database |
 | **GitHub** | Every branch and tag with full history, metadata, README | Unpacks the code, checks every object, compares all branches and tags | Download the bundle and `git clone` it |
 
-Also included: schedules, retention, retries, cancellation, crash recovery, roles, an audit log, a REST API, Prometheus
-metrics, and local or S3-compatible storage. Your data and credentials stay on your servers, and there is no telemetry.
+Every backup is encrypted with AES-256-GCM before it reaches the storage, and streamed, so its size does not matter to
+memory: a 1.2 GB dump was backed up and test-restored by a worker limited to 512 MB.
+
+Also included: schedules, retention, retries, cancellation, crash recovery, users with roles, alerts, an audit log, a REST
+API, Prometheus metrics, and local or S3-compatible storage. Your data and credentials stay on your servers, and there is
+no telemetry.
 
 ## Limits
 
-This is version 0.3.0, before 1.0. Know these before you rely on it:
+This is version 0.4.0, before 1.0. Know these before you rely on it, and keep a second kind of backup for important data:
 
-- Backup files are **not encrypted** by OpenLifeboat. Use storage with encryption at rest.
-- Each file is held in memory, so it does not suit very large databases yet. GitHub repositories are limited to 1 GiB.
+- **If you lose the encryption key, your backups are lost.** The key cannot be rotated yet.
+- PostgreSQL backups are full `pg_dump` exports, without roles and grants. Time and storage grow with the database.
 - GitHub issues, pull requests, wikis and LFS files are not included.
-- There is one user account. Users cannot be managed yet.
-- S3 storage has not been tested against a real provider yet.
+- S3 storage is tested against two S3-compatible servers (Versity S3 Gateway and SeaweedFS), not against AWS itself.
 
 **Use something else** if you need point-in-time recovery or have a very large PostgreSQL database
 ([pgBackRest](https://pgbackrest.org) is built for that), or if you want to back up files
@@ -70,9 +75,9 @@ This is version 0.3.0, before 1.0. Know these before you rely on it:
 
 ## Roadmap
 
-1. Streaming and encryption of backup files
-2. Users and roles in the web UI
-3. Alerts by email and webhook
+1. Encryption key rotation
+2. Compression, and several storage destinations
+3. GitHub issues and pull requests
 4. More sources. [Request one](https://github.com/Praneeth9640/OpenLifeboat/issues/new?template=connector.yml), or
    [build one](docs/CONNECTORS.md): the [example connector](connectors/fixture/src/index.ts) is one short file
 
@@ -106,7 +111,8 @@ Sign in with `BOOTSTRAP_EMAIL` and `BOOTSTRAP_PASSWORD` from `.env`.
 TEST_DATABASE_URL=postgresql://openlifeboat:openlifeboat@localhost:5432/openlifeboat pnpm test
 ```
 
-The integration tests create and drop their own databases on that server, so use one without real data. Without the variable they are skipped.
+The integration tests create and drop their own databases on that server, so use one without real data. Without the variable
+they are skipped. Set `TEST_S3_ENDPOINT` as well to test S3 storage; `docker compose --profile s3` starts a server for it.
 
 ## License
 

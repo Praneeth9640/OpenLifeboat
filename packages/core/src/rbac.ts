@@ -13,7 +13,8 @@ export type Permission =
   | "restore:preview"
   | "restore:execute"
   | "audit:read"
-  | "notification:read";
+  | "notification:read"
+  | "alert:write";
 
 const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
   owner: [
@@ -30,6 +31,7 @@ const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
     "restore:execute",
     "audit:read",
     "notification:read",
+    "alert:write",
   ],
   backup_admin: [
     "org:read",
@@ -44,6 +46,7 @@ const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
     "restore:execute",
     "audit:read",
     "notification:read",
+    "alert:write",
   ],
   operator: [
     "org:read",

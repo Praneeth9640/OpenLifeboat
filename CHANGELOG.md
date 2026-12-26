@@ -1,13 +1,28 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.4.0 (2026-12-27)
+
+The first release since 0.1.0. It also contains 0.2.0 and 0.3.0 below, which were not released on their own. Read
+[docs/UPGRADE.md](docs/UPGRADE.md) before upgrading.
+
+- **Encrypted backups:** every file is encrypted with AES-256-GCM before it reaches the storage. Losing
+  `OPENLIFEBOAT_ENCRYPTION_KEY` now means losing the backups. A command decrypts files without the database.
+- **Large backups:** backups, checks, drills, restores and downloads are streamed and need little memory. The 1 GiB limit for
+  GitHub repositories is gone.
+- **Alerts** by Slack, webhook and email, with retries.
+- **Users:** add people, choose roles, disable accounts, reset passwords, change your own password.
+- S3 storage is tested against real S3 servers. The `minio` service in Compose, whose image is no longer available, is
+  replaced by Versity S3 Gateway.
+- Checking a backup that takes longer than 90 seconds no longer starts a second check.
+
+## 0.3.0 (not released separately)
 
 - **Recovery drills:** restore a backup into a throwaway target, compare it, and report whether it really restores. By hand
   or after every backup. PostgreSQL, GitHub and fixture connectors.
 - **GitHub backups include the code:** every branch and tag with full history, as a git bundle.
 - `scripts/start.sh` starts everything with one command and generates the secrets.
 
-## 0.2.0 (unreleased)
+## 0.2.0 (not released separately)
 
 Read [docs/UPGRADE.md](docs/UPGRADE.md) before upgrading: schedules and retention, which never ran in 0.1.0, now do.
 

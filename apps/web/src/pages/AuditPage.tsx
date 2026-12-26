@@ -22,7 +22,7 @@ export function AuditPage() {
         <h1>Audit</h1>
         <p>Append-oriented history of security-sensitive and administrative actions.</p>
       </div>
-      <section className="panel">
+      <section className="panel table-wrap">
         <table className="table">
           <thead>
             <tr>

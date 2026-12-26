@@ -248,7 +248,7 @@ export function RecoveryPage() {
                     {selected.protected ? "Remove protection" : "Protect"}
                   </button>
                 </div>
-                <strong>Download</strong>
+                <strong>Download (decrypted)</strong>
                 <ul>
                   <li>
                     <a className="link" href={`/api/v1/recovery-points/${selected.id}/manifest`} download>

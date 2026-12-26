@@ -1,6 +1,6 @@
 {
   "name": "@openlifeboat/manifest",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -15,9 +15,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "lint": "echo 'lint ok'"
-  },
-  "dependencies": {
-    "@openlifeboat/crypto": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^5.8.2",

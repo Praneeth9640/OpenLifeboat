@@ -13,7 +13,7 @@ import {
   verifyManifest,
 } from "@openlifeboat/core";
 import { auditEvents, backupJobs, backupManifests, integrations, notifications } from "@openlifeboat/db";
-import { addIntegration, captureOne, createTenant, describeWithDatabase, script, useContext } from "./harness.js";
+import { addIntegration, captureOne, createTenant, decrypted, describeWithDatabase, script, useContext } from "./harness.js";
 
 describeWithDatabase("backup jobs", () => {
   const ctx = useContext();
@@ -40,7 +40,7 @@ describeWithDatabase("backup jobs", () => {
     expect(await runBackupJob(ctx.db, ctx.storage, job.id)).toEqual({ status: "succeeded" });
     const manifest = (await manifestOf(job.id))!;
     expect(manifest.verificationStatus).toBe("passed");
-    const document = JSON.parse((await ctx.storage.getObject(manifest.documentKey!)).toString());
+    const document = JSON.parse((await decrypted(ctx.storage.store.get(manifest.documentKey!)!)).toString());
     expect(document).toMatchObject({ backupId: job.id, connectorId: "scripted", connectorVersion: "1.0.0", completionStatus: "complete" });
     expect(document.artifacts[0].checksum).toMatch(/^[0-9a-f]{64}$/);
     expect(JSON.stringify(document)).not.toContain("s3cret");
@@ -52,7 +52,7 @@ describeWithDatabase("backup jobs", () => {
       const { job, tenant } = await start();
       await runBackupJob(ctx.db, ctx.storage, job.id);
       const manifest = (await manifestOf(job.id))!;
-      const artifactKey = objectsOf(job.id).find((k) => k.endsWith("one.txt"))!;
+      const artifactKey = objectsOf(job.id).find((k) => k.endsWith("one.txt.enc"))!;
       if (damage === "artifact") ctx.storage.store.set(artifactKey, Buffer.from("tampered"));
       if (damage === "manifest") ctx.storage.store.set(manifest.documentKey!, Buffer.from("{}"));
       if (damage === "missing") ctx.storage.store.delete(artifactKey);
@@ -138,7 +138,7 @@ describeWithDatabase("backup jobs", () => {
     }));
     expect(await runBackupJob(ctx.db, ctx.storage, partial.job.id)).toEqual({ status: "partially_succeeded" });
     const manifest = (await manifestOf(partial.job.id))!;
-    const document = JSON.parse((await ctx.storage.getObject(manifest.documentKey!)).toString());
+    const document = JSON.parse((await decrypted(ctx.storage.store.get(manifest.documentKey!)!)).toString());
     expect(document).toMatchObject({ completionStatus: "partial", failedResources: [{ id: "two", reason: "no access" }] });
 
     const empty = await start(async () => ({ resources: [], completionStatus: "complete" }));

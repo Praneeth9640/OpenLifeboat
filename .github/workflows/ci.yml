@@ -25,6 +25,7 @@ jobs:
 
     env:
       TEST_DATABASE_URL: postgresql://openlifeboat:openlifeboat@localhost:5432/openlifeboat
+      TEST_S3_ENDPOINT: http://localhost:9000
 
     steps:
       - uses: actions/checkout@v4
@@ -38,6 +39,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Check the PostgreSQL client used by connector tests
         run: pg_dump --version
+      - name: Start the S3 server used by storage tests
+        run: |
+          docker run -d -p 127.0.0.1:9000:7070 -e ROOT_ACCESS_KEY=minioadmin -e ROOT_SECRET_KEY=minioadmin \
+            versity/versitygw:v1.12.0 posix /tmp
+          timeout 30 bash -c 'until (echo > /dev/tcp/127.0.0.1/9000) 2>/dev/null; do sleep 1; done'
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build

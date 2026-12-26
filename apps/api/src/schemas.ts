@@ -14,6 +14,39 @@ export const page = z.object({
 });
 
 export const signInBody = z.object({ email: z.string().min(1).max(320), password: z.string().min(1).max(1024) });
+export const changePasswordBody = z.object({ currentPassword: z.string().min(1).max(1024), newPassword: z.string().min(1).max(1024) });
+
+const role = z.enum(["owner", "backup_admin", "operator", "viewer"]);
+const email = z.string().trim().max(320).email();
+export const createMemberBody = z.object({
+  email,
+  displayName: z.string().trim().min(1).max(200),
+  role,
+  canRestore: z.boolean().default(false),
+});
+export const updateMemberBody = z
+  .object({ role, canRestore: z.boolean(), status: z.enum(["active", "disabled"]) })
+  .partial()
+  .strict()
+  .refine((body) => Object.values(body).some((v) => v !== undefined), "Nothing to change");
+
+const alertFields = { name: z.string().trim().min(1).max(200), events: z.enum(["problems", "all"]) };
+const alertUrl = z.string().trim().min(1).max(2_000);
+export const createAlertChannelBody = z.object({
+  name: alertFields.name,
+  events: alertFields.events.default("problems"),
+  channel: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("webhook"), url: alertUrl, secret: z.preprocess(blankAsUndefined, z.string().max(1_000).optional()) }),
+    z.object({ type: z.literal("slack"), url: alertUrl }),
+    z.object({ type: z.literal("email"), address: email }),
+  ]),
+});
+export const updateAlertChannelBody = z
+  .object({ ...alertFields, enabled: z.boolean() })
+  .partial()
+  .strict()
+  .refine((body) => Object.values(body).some((v) => v !== undefined), "Nothing to change");
+
 export const createIntegrationBody = z.object({
   connectorId: z.string().min(1).max(100),
   displayName: z.string().trim().min(1).max(200),

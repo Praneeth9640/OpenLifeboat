@@ -47,7 +47,8 @@ export type ResourceRef = {
 
 export type BackupArtifactWrite = {
   relativePath: string;
-  data: Buffer | AsyncIterable<Buffer>;
+  /** Pass a stream for anything that can be large. If it throws, the artifact is not stored. */
+  data: Buffer | AsyncIterable<Uint8Array>;
   contentType?: string;
 };
 
@@ -71,12 +72,21 @@ export type BackupResult = {
   skipped?: ResourceIssue[];
 };
 
+export type ArtifactReader = {
+  /** Reads a small artifact into memory. */
+  readArtifact: (relativePath: string) => Promise<Buffer>;
+  /**
+   * Streams an artifact of any size. A damaged artifact makes the stream throw before its last
+   * chunk, so do not act on the data for good, such as by committing, until the stream has ended.
+   */
+  openArtifact: (relativePath: string) => AsyncIterable<Uint8Array>;
+};
+
 export type RestoreContext = {
   jobId: string;
   scope: Record<string, unknown>;
   destination: Record<string, unknown>;
-  readArtifact: (relativePath: string) => Promise<Buffer>;
-};
+} & ArtifactReader;
 
 export type RestorePreview = {
   supported: ResourceRef[];
@@ -97,8 +107,7 @@ export type RestoreResult = {
 export type DrillContext = {
   drillId: string;
   resources: Array<ResourceRef & { artifactPath?: string }>;
-  readArtifact: (relativePath: string) => Promise<Buffer>;
-};
+} & ArtifactReader;
 
 export type DrillCheck = { name: string; ok: boolean; detail: string };
 

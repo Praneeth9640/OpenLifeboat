@@ -11,11 +11,11 @@ import {
 import { ConnectorError, getConnector, type DrillCheck, type ResourceRef } from "@openlifeboat/connector-sdk";
 import type { ObjectStorage } from "@openlifeboat/storage";
 import { logger } from "@openlifeboat/observability";
+import { artifactReader } from "./artifacts.js";
 import { ApiError, badRequest, conflict, notFound } from "./errors.js";
 import { recordAudit } from "./audit.js";
 import { HEARTBEAT_INTERVAL_MS, safeErrorMessage } from "./jobs.js";
 import { notifyOrg } from "./notify.js";
-import { readVerified } from "./recovery-points.js";
 
 async function insertDrill(
   db: DbExecutor,
@@ -137,11 +137,7 @@ export async function runDrill(db: Database, storage: ObjectStorage, drillId: st
     checks = await connector.drill({
       drillId,
       resources: manifest.resourceIndex as ResourceRef[],
-      readArtifact: async (relativePath) => {
-        const artifact = artifacts.find((a) => a.relativePath === relativePath);
-        if (!artifact) throw new ConnectorError(`The backup has no ${relativePath}`, "fatal");
-        return readVerified(storage, artifact.storageKey, artifact.checksum);
-      },
+      ...artifactReader(storage, artifacts, (path) => new ConnectorError(`The backup has no ${path}`, "fatal")),
     });
     status = checks.length > 0 && checks.every((c) => c.ok) ? "passed" : "failed";
     if (status === "failed") message = checks.length ? "The restored data does not match the backup" : "Nothing was checked";

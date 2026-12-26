@@ -1,18 +1,11 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { getMasterKey } from "./master-key.js";
+
+export { getMasterKey, usesExampleKey } from "./master-key.js";
+export { artifactKeyId, decryptStream, DecryptionError, ENCRYPTION_FORMAT, encryptStream } from "./stream.js";
 
 const ALGO = "aes-256-gcm";
 const IV_LENGTH = 12;
-
-export function getMasterKey(envKey = process.env.OPENLIFEBOAT_ENCRYPTION_KEY): Buffer {
-  if (!envKey) {
-    throw new Error("OPENLIFEBOAT_ENCRYPTION_KEY is required");
-  }
-  const key = Buffer.from(envKey, "base64");
-  if (key.length < 32) {
-    throw new Error("OPENLIFEBOAT_ENCRYPTION_KEY must decode to at least 32 bytes");
-  }
-  return key.subarray(0, 32);
-}
 
 export function encryptSecret(plaintext: string, masterKey = getMasterKey()): string {
   const iv = randomBytes(IV_LENGTH);

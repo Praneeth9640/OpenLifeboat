@@ -4,15 +4,13 @@ import {
   GetObjectCommand,
   HeadBucketCommand,
   ListObjectsV2Command,
-  PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, open, readdir, rename, stat, unlink } from "node:fs/promises";
 import { dirname, resolve as resolvePath, sep } from "node:path";
 import { Readable } from "node:stream";
-import { sha256Hex } from "@openlifeboat/crypto";
 
 export type ObjectMeta = {
   key: string;
@@ -28,10 +26,33 @@ export class ObjectNotFoundError extends Error {
   }
 }
 
+export type ObjectBody = Buffer | AsyncIterable<Uint8Array>;
+
+/** Passes a body through while computing its size and SHA-256. */
+function measured(body: ObjectBody) {
+  const hash = createHash("sha256");
+  let sizeBytes = 0;
+  async function* chunks(): AsyncGenerator<Uint8Array> {
+    for await (const chunk of Buffer.isBuffer(body) ? [body] : body) {
+      hash.update(chunk);
+      sizeBytes += chunk.length;
+      yield chunk;
+    }
+  }
+  return { chunks: chunks(), result: () => ({ sizeBytes, checksum: hash.digest("hex") }) };
+}
+
+// S3 allows 10,000 parts, so this part size allows objects of about 312 GiB. Each upload holds
+// a few parts in memory.
+const S3_PART_BYTES = 32 * 1024 * 1024;
+const S3_PARALLEL_PARTS = 2;
+
 export interface ObjectStorage {
   ensureBucket(): Promise<void>;
-  putObject(key: string, body: Buffer | Readable, contentType?: string): Promise<{ sizeBytes: number; checksum: string }>;
-  getObject(key: string): Promise<Buffer>;
+  /** Stores the object in constant memory. If `body` throws, nothing is stored under `key`. */
+  putObject(key: string, body: ObjectBody, contentType?: string): Promise<{ sizeBytes: number; checksum: string }>;
+  /** Rejects with ObjectNotFoundError before returning a stream if the object does not exist. */
+  getObject(key: string): Promise<AsyncIterable<Uint8Array>>;
   deleteObject(key: string): Promise<void>;
   listObjects(prefix: string): Promise<ObjectMeta[]>;
   healthCheck(): Promise<boolean>;
@@ -51,6 +72,10 @@ export function createS3Storage(config: S3StorageConfig): ObjectStorage {
     region: config.region ?? "us-east-1",
     endpoint: config.endpoint,
     forcePathStyle: config.forcePathStyle ?? true,
+    // Not every S3-compatible provider supports the newer checksum headers. OpenLifeboat checks
+    // the SHA-256 of every object itself.
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
     credentials: {
       accessKeyId: config.accessKeyId,
       secretAccessKey: config.secretAccessKey,
@@ -67,41 +92,22 @@ export function createS3Storage(config: S3StorageConfig): ObjectStorage {
     },
 
     async putObject(key, body, contentType = "application/octet-stream") {
-      const buffer = Buffer.isBuffer(body) ? body : Buffer.concat(await collectStream(body));
-      const checksum = sha256Hex(buffer);
-      if (buffer.length > 5 * 1024 * 1024) {
-        const upload = new Upload({
-          client,
-          params: {
-            Bucket: config.bucket,
-            Key: key,
-            Body: buffer,
-            ContentType: contentType,
-            Metadata: { checksum },
-          },
-        });
-        await upload.done();
-      } else {
-        await client.send(
-          new PutObjectCommand({
-            Bucket: config.bucket,
-            Key: key,
-            Body: buffer,
-            ContentType: contentType,
-            Metadata: { checksum },
-          }),
-        );
-      }
-      return { sizeBytes: buffer.length, checksum };
+      const { chunks, result } = measured(body);
+      // Uses a single request for small objects, and removes the parts of a failed upload.
+      await new Upload({
+        client,
+        params: { Bucket: config.bucket, Key: key, Body: Readable.from(chunks), ContentType: contentType },
+        partSize: S3_PART_BYTES,
+        queueSize: S3_PARALLEL_PARTS,
+      }).done();
+      return result();
     },
 
     async getObject(key) {
       const res = await client.send(new GetObjectCommand({ Bucket: config.bucket, Key: key })).catch((error: Error) => {
         throw error.name === "NoSuchKey" ? new ObjectNotFoundError(key) : error;
       });
-      if (!res.Body) return Buffer.alloc(0);
-      const bytes = await res.Body.transformToByteArray();
-      return Buffer.from(bytes);
+      return (res.Body as Readable | undefined) ?? Readable.from([]);
     },
 
     async deleteObject(key) {
@@ -138,14 +144,22 @@ export function createMemoryStorage(): ObjectStorage & { store: Map<string, Buff
     store,
     async ensureBucket() {},
     async putObject(key, body) {
-      const buffer = Buffer.isBuffer(body) ? body : Buffer.concat(await collectStream(body));
-      store.set(key, buffer);
-      return { sizeBytes: buffer.length, checksum: sha256Hex(buffer) };
+      const { chunks, result } = measured(body);
+      const parts: Uint8Array[] = [];
+      for await (const chunk of chunks) parts.push(chunk);
+      store.set(key, Buffer.concat(parts));
+      return result();
     },
     async getObject(key) {
       const value = store.get(key);
       if (!value) throw new ObjectNotFoundError(key);
-      return value;
+      // In pieces, like real storage.
+      const size = 64 * 1024;
+      return Readable.from(
+        (function* () {
+          for (let at = 0; at < value.length; at += size) yield value.subarray(at, at + size);
+        })(),
+      );
     },
     async deleteObject(key) {
       store.delete(key);
@@ -159,14 +173,6 @@ export function createMemoryStorage(): ObjectStorage & { store: Map<string, Buff
       return true;
     },
   };
-}
-
-async function collectStream(stream: Readable): Promise<Buffer[]> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return chunks;
 }
 
 export function createFilesystemStorage(rootDir = process.env.LOCAL_STORAGE_DIR ?? "./tmp/object-storage"): ObjectStorage {
@@ -183,19 +189,31 @@ export function createFilesystemStorage(rootDir = process.env.LOCAL_STORAGE_DIR 
       await mkdir(rootDir, { recursive: true });
     },
     async putObject(key, body) {
-      const buffer = Buffer.isBuffer(body) ? body : Buffer.concat(await collectStream(body));
       const full = resolve(key);
       await mkdir(dirname(full), { recursive: true });
       // Write then rename, so a crash cannot leave a truncated object under its final name.
       const temp = `${full}.${randomUUID()}.partial`;
-      await writeFile(temp, buffer);
-      await rename(temp, full);
-      return { sizeBytes: buffer.length, checksum: sha256Hex(buffer) };
+      const { chunks, result } = measured(body);
+      try {
+        const file = await open(temp, "wx");
+        try {
+          for await (const chunk of chunks) await file.appendFile(chunk);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await rename(temp, full);
+      } catch (error) {
+        await unlink(temp).catch(() => {});
+        throw error;
+      }
+      return result();
     },
     async getObject(key) {
-      return readFile(resolve(key)).catch((error: NodeJS.ErrnoException) => {
+      const file = await open(resolve(key)).catch((error: NodeJS.ErrnoException) => {
         throw error.code === "ENOENT" ? new ObjectNotFoundError(key) : error;
       });
+      return file.createReadStream({ highWaterMark: 256 * 1024 });
     },
     async deleteObject(key) {
       try {
@@ -243,7 +261,7 @@ export function storageFromEnv(): ObjectStorage {
     return createMemoryStorage();
   }
   return createS3Storage({
-    endpoint: process.env.S3_ENDPOINT,
+    endpoint: process.env.S3_ENDPOINT || undefined,
     region: process.env.S3_REGION ?? "us-east-1",
     accessKeyId: process.env.S3_ACCESS_KEY_ID ?? "minioadmin",
     secretAccessKey: process.env.S3_SECRET_ACCESS_KEY ?? "minioadmin",

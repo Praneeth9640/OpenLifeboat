@@ -199,7 +199,13 @@ importers:
       drizzle-orm:
         specifier: ^0.45.2
         version: 0.45.4(gel@2.2.1)(postgres@3.4.11)
+      nodemailer:
+        specifier: ^11.2.0
+        version: 11.2.0
     devDependencies:
+      '@types/nodemailer':
+        specifier: ^8.0.2
+        version: 8.0.2
       typescript:
         specifier: ^5.8.2
         version: 5.9.3
@@ -239,10 +245,6 @@ importers:
         version: 3.2.7(@types/node@22.20.8)(tsx@4.23.16)(yaml@2.9.1)
 
   packages/manifest:
-    dependencies:
-      '@openlifeboat/crypto':
-        specifier: workspace:*
-        version: link:../crypto
     devDependencies:
       typescript:
         specifier: ^5.8.2
@@ -287,9 +289,6 @@ importers:
       '@aws-sdk/lib-storage':
         specifier: ^3.758.0
         version: 3.1189.0(@aws-sdk/client-s3@3.1189.0)
-      '@openlifeboat/crypto':
-        specifier: workspace:*
-        version: link:../crypto
     devDependencies:
       typescript:
         specifier: ^5.8.2
@@ -1516,6 +1515,9 @@ packages:
   '@types/node@22.20.8':
     resolution: {integrity: sha512-HIbu2jGjtyPQptTmB/D/rtGXwdz5ZRxQ9AkMJCT/t7jNNg/+91X+pOBGV9/PC1Qt78QXrnptUfkssoDQyWgsAA==}
 
+  '@types/nodemailer@8.0.2':
+    resolution: {integrity: sha512-c7M5ox8p0nEOfbJ2E9Qcmt8/QCu/VzsiAhzBiZbvky2PhKZDHpKB3sQHBM5MEZNkCfBOaS6S9//AGPRTNB7IaA==}
+
   '@types/react-dom@19.3.0':
     resolution: {integrity: sha512-ZI7bU42mZXXKHn/qNLEw2IrbiINU7X5+vfgdixBHkCNpYWXjKgfQ/P+uyGb5CjOLB9UcnTeg3rylQtV2hym44Q==}
     peerDependencies:
@@ -2033,6 +2035,10 @@ packages:
   node-releases@2.0.69:
     resolution: {integrity: sha512-d5F42lBs2joQkGNrIMVwWvM9wfSqvU/a3Lg+1GJMbNhflgOE6riYjwjkfCyNzNpvblWPeLIUn5Z78Rx6mAGXBg==}
     engines: {node: '>=18'}
+
+  nodemailer@11.2.0:
+    resolution: {integrity: sha512-JZ4P/tTPelOob20ST41L/4VxkE8PST2lAgTSPsWds0mzy0tT/k3gT7tQiAYrhT72YHIY5wgx4qGGNM/pQgT6Tg==}
+    engines: {node: '>=20.0.0'}
 
   on-exit-leak-free@2.1.2:
     resolution: {integrity: sha512-0eJJY6hXLGf1udHwfNftBqH+g73EU4B504nZeKpz1sYRKafAghwxEJunB2O7rDZkL4PGfsMVnTXZ2EjibbqcsA==}
@@ -3291,6 +3297,10 @@ snapshots:
     dependencies:
       undici-types: 6.21.0
 
+  '@types/nodemailer@8.0.2':
+    dependencies:
+      '@types/node': 22.20.8
+
   '@types/react-dom@19.3.0(@types/react@19.3.3)':
     dependencies:
       '@types/react': 19.3.3
@@ -3812,6 +3822,8 @@ snapshots:
   node-gyp-build@4.8.4: {}
 
   node-releases@2.0.69: {}
+
+  nodemailer@11.2.0: {}
 
   on-exit-leak-free@2.1.2: {}
 
