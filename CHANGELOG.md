@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Alerts could be sent a few seconds late when the database clock was slightly ahead. This also made a test fail at random.
+
 ## 0.4.0 (2026-12-27)
 
 The first release since 0.1.0. It also contains 0.2.0 and 0.3.0 below, which were not released on their own. Read
