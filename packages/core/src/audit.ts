@@ -1,7 +1,7 @@
-import { auditEvents, type Database } from "@openlifeboat/db";
+import { auditEvents, type DbExecutor } from "@openlifeboat/db";
 
 export async function recordAudit(
-  db: Database,
+  db: DbExecutor,
   input: {
     organizationId: string;
     actorId?: string | null;

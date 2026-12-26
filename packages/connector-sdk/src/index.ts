@@ -56,6 +56,19 @@ export type BackupContext = {
   resourceScope: Record<string, unknown>;
   writeArtifact: (artifact: BackupArtifactWrite) => Promise<{ storageKey: string; sizeBytes: number; checksum: string }>;
   reportProgress: (stage: string, detail?: Record<string, unknown>) => Promise<void>;
+  /** Aborted when the job is cancelled or this worker loses ownership of it. */
+  signal?: AbortSignal;
+};
+
+export type ResourceIssue = ResourceRef & { reason: string };
+
+export type BackupResult = {
+  /** Only resources that were actually captured. */
+  resources: Array<ResourceRef & { artifactPath?: string }>;
+  completionStatus: "complete" | "partial";
+  /** Resources that were requested but not captured. Required reading for a partial backup. */
+  failed?: ResourceIssue[];
+  skipped?: ResourceIssue[];
 };
 
 export type RestoreContext = {
@@ -69,6 +82,8 @@ export type RestorePreview = {
   supported: ResourceRef[];
   unsupported: Array<ResourceRef & { reason: string }>;
   warnings: string[];
+  /** Problems that must be fixed before this restore may start, such as a missing destination. */
+  blockers?: string[];
   destructive: boolean;
 };
 
@@ -79,6 +94,14 @@ export type RestoreResult = {
   validationStatus: "passed" | "failed" | "unknown";
 };
 
+export type DrillContext = {
+  drillId: string;
+  resources: Array<ResourceRef & { artifactPath?: string }>;
+  readArtifact: (relativePath: string) => Promise<Buffer>;
+};
+
+export type DrillCheck = { name: string; ok: boolean; detail: string };
+
 export interface Connector {
   id: string;
   version: string;
@@ -87,7 +110,7 @@ export interface Connector {
   getCapabilities(): ResourceCapability[];
   validateConnection(config: Record<string, unknown>, secret: string): Promise<{ ok: true } | { ok: false; message: string }>;
   enumerateResources(config: Record<string, unknown>, secret: string, scope: Record<string, unknown>): Promise<ResourceRef[]>;
-  backup(config: Record<string, unknown>, secret: string, ctx: BackupContext): Promise<{ resources: ResourceRef[]; completionStatus: "complete" | "partial" }>;
+  backup(config: Record<string, unknown>, secret: string, ctx: BackupContext): Promise<BackupResult>;
   previewRestore?(
     config: Record<string, unknown>,
     secret: string,
@@ -95,6 +118,33 @@ export interface Connector {
     destination: Record<string, unknown>,
   ): Promise<RestorePreview>;
   restore?(config: Record<string, unknown>, secret: string, ctx: RestoreContext, resources: ResourceRef[]): Promise<RestoreResult>;
+  /**
+   * Restores a backup into a throwaway target, compares the result with the backup, and removes the
+   * target. It must never touch the source. Throw a `fatal` ConnectorError if the backup does not
+   * restore, and any other class if the test itself could not be carried out.
+   */
+  drill?(ctx: DrillContext): Promise<DrillCheck[]>;
+  /** Why drills cannot run in this installation, or null if they can. */
+  drillBlocker?(): string | null;
+}
+
+/**
+ * Rejects config that a connector did not declare. Config is stored and returned in plaintext,
+ * so fields declared as `secret` are refused here and must be sent as the integration secret.
+ */
+export function validateConfig(connector: Connector, config: Record<string, unknown>): string[] {
+  const errors: string[] = [];
+  const fields = new Map(connector.configSchema.fields.map((f) => [f.name, f]));
+  for (const [key, value] of Object.entries(config)) {
+    const field = fields.get(key);
+    if (!field) errors.push(`Unknown config field: ${key}`);
+    else if (field.type === "secret") errors.push(`${key} must be sent as the integration secret, not as config`);
+    else if (field.type !== "json" && typeof value !== field.type) errors.push(`${key} must be a ${field.type}`);
+  }
+  for (const field of fields.values()) {
+    if (field.required && field.type !== "secret" && config[field.name] === undefined) errors.push(`${field.name} is required`);
+  }
+  return errors;
 }
 
 const registry = new Map<string, Connector>();

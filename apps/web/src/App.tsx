@@ -3,6 +3,7 @@ import { useAuth } from "./auth";
 import { LoginPage } from "./pages/LoginPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { IntegrationsPage } from "./pages/IntegrationsPage";
+import { PoliciesPage } from "./pages/PoliciesPage";
 import { JobsPage } from "./pages/JobsPage";
 import { RecoveryPage } from "./pages/RecoveryPage";
 import { AuditPage } from "./pages/AuditPage";
@@ -21,6 +22,7 @@ function Shell({ children }: { children: React.ReactNode }) {
             Dashboard
           </NavLink>
           <NavLink to="/integrations">Integrations</NavLink>
+          <NavLink to="/policies">Backup policies</NavLink>
           <NavLink to="/jobs">Jobs</NavLink>
           <NavLink to="/recovery">Recovery</NavLink>
           <NavLink to="/audit">Audit</NavLink>
@@ -66,6 +68,14 @@ export function App() {
         element={
           <Protected>
             <IntegrationsPage />
+          </Protected>
+        }
+      />
+      <Route
+        path="/policies"
+        element={
+          <Protected>
+            <PoliciesPage />
           </Protected>
         }
       />

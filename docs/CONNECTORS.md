@@ -20,8 +20,8 @@ Restore support is **never** inferred from backup support.
 | ID | Backup | Restore | Notes |
 | --- | --- | --- | --- |
 | `fixture` | yes | yes | Deterministic CI/demo connector |
-| `github` | yes | no | Repo metadata + README snapshot |
-| `postgresql` | yes | yes | `pg_dump` / `psql` logical backup |
+| `github` | yes | no | Full git history as a bundle, metadata, README. Supports drills |
+| `postgresql` | yes | yes | `pg_dump` / `psql`; restores into an empty database. Supports drills |
 
 See per-connector READMEs under `connectors/*/README.md`.
 
@@ -32,3 +32,29 @@ See per-connector READMEs under `connectors/*/README.md`.
 3. Call `registerConnector(...)`
 4. Add unit + contract tests
 5. Document limitations honestly
+
+`connectors/fixture` is a small working example.
+
+## Rules for `backup`
+
+- Return only captured resources in `resources`. Put the others in `failed` or `skipped` with a reason; any `failed` entry
+  makes the backup partial.
+- Throw `ConnectorError` with the right class. Only `transient` and `rate_limit` are retried; pass `retryAfterMs` when the
+  provider gives one. `auth` marks the integration as needing a new credential.
+- Pass `ctx.signal` to requests and child processes so that jobs can be cancelled, and call `ctx.reportProgress` often.
+- Declare every config field in `configSchema`. Undeclared fields are rejected, and config is stored in plaintext, so
+  anything secret belongs in the integration secret.
+
+## Rules for `drill` (optional)
+
+- Restore into a throwaway target, compare it with the backup, and remove the target. Never touch the source.
+- Return one check per thing you compared. Do not report a check for something you did not compare.
+- Throw a `fatal` `ConnectorError` if the backup does not restore. Use another class if the test could not run, so that the
+  backup is not blamed.
+- If drills need setup, return the reason from `drillBlocker`.
+
+## Rules for `restore`
+
+- List problems that must stop the restore in `blockers` of `previewRestore`.
+- Never overwrite silently: fail on a conflict unless `destination.overwrite` is set.
+- Report `validationStatus: "passed"` only if the restored data was read back and compared; otherwise use `unknown`.

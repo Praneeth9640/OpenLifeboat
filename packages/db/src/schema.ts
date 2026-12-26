@@ -1,4 +1,5 @@
 import {
+  bigint,
   boolean,
   integer,
   jsonb,
@@ -105,6 +106,8 @@ export const backupPolicies = pgTable("backup_policies", {
   scheduleCron: text("schedule_cron"),
   retentionDays: integer("retention_days").notNull().default(30),
   paused: boolean("paused").notNull().default(false),
+  drillAfterBackup: boolean("drill_after_backup").notNull().default(false),
+  lastScheduledAt: timestamp("last_scheduled_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -118,6 +121,11 @@ export const backupJobs = pgTable("backup_jobs", {
     .notNull()
     .references(() => integrations.id),
   status: jobStatusEnum("status").notNull().default("queued"),
+  trigger: text("trigger").$type<"manual" | "scheduled">().notNull().default("manual"),
+  attempt: integer("attempt").notNull().default(0),
+  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
+  nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
+  cancelRequestedAt: timestamp("cancel_requested_at", { withTimezone: true }),
   progress: jsonb("progress").$type<Record<string, unknown>>().notNull().default({}),
   errorCode: text("error_code"),
   errorMessage: text("error_message"),
@@ -141,6 +149,10 @@ export const backupManifests = pgTable("backup_manifests", {
   checksums: jsonb("checksums").$type<Record<string, string>>().notNull().default({}),
   completionStatus: text("completion_status").notNull().default("complete"),
   verificationStatus: verificationStatusEnum("verification_status").notNull().default("pending"),
+  protected: boolean("protected").notNull().default(false),
+  expiredAt: timestamp("expired_at", { withTimezone: true }),
+  purgedAt: timestamp("purged_at", { withTimezone: true }),
+  documentKey: text("document_key"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -149,8 +161,9 @@ export const backupArtifacts = pgTable("backup_artifacts", {
   manifestId: uuid("manifest_id")
     .notNull()
     .references(() => backupManifests.id),
+  relativePath: text("relative_path").notNull(),
   storageKey: text("storage_key").notNull(),
-  sizeBytes: integer("size_bytes").notNull().default(0),
+  sizeBytes: bigint("size_bytes", { mode: "number" }).notNull().default(0),
   checksum: text("checksum").notNull(),
   encryptionMetadata: jsonb("encryption_metadata").$type<Record<string, unknown>>().notNull().default({}),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -180,11 +193,31 @@ export const restoreJobs = pgTable("restore_jobs", {
     .references(() => users.id),
   scope: jsonb("scope").$type<Record<string, unknown>>().notNull().default({}),
   destination: jsonb("destination").$type<Record<string, unknown>>().notNull().default({}),
+  encryptedDestination: text("encrypted_destination"),
+  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
   status: jobStatusEnum("status").notNull().default("queued"),
   result: jsonb("result").$type<Record<string, unknown>>().notNull().default({}),
   confirmationToken: text("confirmation_token"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   finishedAt: timestamp("finished_at", { withTimezone: true }),
+});
+
+export const recoveryDrills = pgTable("recovery_drills", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  organizationId: uuid("organization_id")
+    .notNull()
+    .references(() => organizations.id),
+  manifestId: uuid("manifest_id")
+    .notNull()
+    .references(() => backupManifests.id),
+  requestedBy: uuid("requested_by").references(() => users.id),
+  status: text("status").$type<"queued" | "running" | "passed" | "failed" | "error">().notNull().default("queued"),
+  checks: jsonb("checks").$type<Array<{ name: string; ok: boolean; detail: string }>>().notNull().default([]),
+  message: text("message"),
+  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
+  startedAt: timestamp("started_at", { withTimezone: true }),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
 export const auditEvents = pgTable("audit_events", {

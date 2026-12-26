@@ -1,6 +1,6 @@
 import { sha256Hex } from "@openlifeboat/crypto";
 
-export const MANIFEST_SCHEMA_VERSION = "1.0.0";
+export const MANIFEST_SCHEMA_VERSION = "1.1.0";
 
 export type ManifestResource = {
   type: string;
@@ -28,7 +28,17 @@ export type BackupManifestDocument = {
   }>;
   encryptionMetadata: Record<string, unknown>;
   completionStatus: "complete" | "partial";
+  /** Requested resources that this backup does not contain. */
+  failedResources?: ManifestIssue[];
+  skippedResources?: ManifestIssue[];
 };
+
+export type ManifestIssue = { type: string; id: string; name?: string; reason: string };
+
+/** Minor and patch versions are additive; a different major version is not readable. */
+export function isSupportedSchemaVersion(version: string): boolean {
+  return version.split(".")[0] === MANIFEST_SCHEMA_VERSION.split(".")[0];
+}
 
 export function buildManifest(input: Omit<BackupManifestDocument, "schemaVersion">): BackupManifestDocument {
   return {

@@ -6,10 +6,11 @@ Thanks for helping build transparent backup, verification, and recovery tooling.
 
 1. Install Node.js 22+ and [pnpm](https://pnpm.io).
 2. Copy `.env.example` to `.env` and adjust secrets.
-3. Start infrastructure: `docker compose -f deploy/docker/docker-compose.yml up -d postgres redis minio minio-init`
+3. Start infrastructure: `docker compose -f deploy/docker/docker-compose.yml up -d postgres redis`
 4. Install deps: `pnpm install`
-5. Run migrations: `pnpm db:migrate`
-6. Start API + web + worker: `pnpm dev`
+5. Build once, then run migrations: `pnpm build && pnpm db:migrate`
+6. Start API, web, worker and scheduler: `pnpm dev`
+7. Run all tests: see "Test" in the [README](./README.md)
 
 ## Project principles
 
@@ -17,6 +18,12 @@ Thanks for helping build transparent backup, verification, and recovery tooling.
 - Declare connector capabilities explicitly — never infer restore from backup support.
 - Do not store secrets in source, logs, or API responses after creation.
 - Prefer streaming/chunking over loading large payloads into memory.
+
+## Good first contributions
+
+- A connector for another source: see [docs/CONNECTORS.md](docs/CONNECTORS.md). A `drill` makes it far more useful.
+- Tests against more S3-compatible providers.
+- Fixes to documentation that confused you.
 
 ## Pull requests
 

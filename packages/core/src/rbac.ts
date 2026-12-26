@@ -8,6 +8,8 @@ export type Permission =
   | "backup:read"
   | "backup:write"
   | "backup:cancel"
+  | "backup:export"
+  | "retention:write"
   | "restore:preview"
   | "restore:execute"
   | "audit:read"
@@ -22,6 +24,8 @@ const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
     "backup:read",
     "backup:write",
     "backup:cancel",
+    "backup:export",
+    "retention:write",
     "restore:preview",
     "restore:execute",
     "audit:read",
@@ -34,6 +38,8 @@ const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
     "backup:read",
     "backup:write",
     "backup:cancel",
+    "backup:export",
+    "retention:write",
     "restore:preview",
     "restore:execute",
     "audit:read",

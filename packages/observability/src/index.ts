@@ -9,6 +9,14 @@ export function createCorrelationId(): string {
   return randomUUID();
 }
 
+/** Strips credentials from URLs and well-known token formats inside free text. */
+export function redactText(text: string): string {
+  return text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+(?::[^\s@]*)?@/gi, "$1[REDACTED]@")
+    .replace(/\b(password|token|secret)=[^\s&]+/gi, "$1=[REDACTED]")
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,})/g, "[REDACTED]");
+}
+
 export function redactValue(key: string, value: unknown): unknown {
   if (SECRET_KEYS.some((k) => key.toLowerCase().includes(k.toLowerCase()))) {
     return "[REDACTED]";
@@ -16,7 +24,7 @@ export function redactValue(key: string, value: unknown): unknown {
   if (typeof value === "string" && value.length > 5000) {
     return `${value.slice(0, 64)}…[truncated ${value.length} chars]`;
   }
-  return value;
+  return typeof value === "string" ? redactText(value) : value;
 }
 
 export function redactObject(input: Record<string, unknown>): Record<string, unknown> {

@@ -2,7 +2,8 @@
 
 ## Scope (MVP)
 
-- Selected repositories (or recent user repos)
+- Selected repositories (`repos` in the policy scope or integration config), or every repository the token can list
+- Every branch and tag with full history, as `repository.bundle`
 - Repository metadata via GitHub REST API
 - README snapshot when available
 
@@ -12,6 +13,13 @@
 
 ## Limitations
 
+- Git LFS files and submodule contents are not included, and a repository can be at most 1 GiB
 - Issues, pull requests, Actions artifacts, Wiki, Packages, and organization settings are **not** backed up in MVP
-- **Restore is not supported** — backups are export/verify only
-- Provider rate limits apply; transient failures are classified for bounded retry
+- **Nothing is pushed back to GitHub.** Download `repository.bundle` under Recovery, then run `git clone repository.bundle`
+- An unreadable repository makes the backup partial and is named in the manifest
+- Provider rate limits apply; `retry-after` is honoured, up to three attempts
+
+## Recovery drill
+
+Unpacks each bundle into an empty repository, runs `git fsck`, and compares every branch and tag with the commits recorded
+at backup time. Needs `git` on the worker.

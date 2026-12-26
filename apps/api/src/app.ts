@@ -1,6 +1,8 @@
-import Fastify from "fastify";
+import { timingSafeEqual } from "node:crypto";
+import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import cors from "@fastify/cors";
 import cookie from "@fastify/cookie";
+import rateLimit from "@fastify/rate-limit";
 import swagger from "@fastify/swagger";
 import swaggerUi from "@fastify/swagger-ui";
 import { and, desc, eq, sql } from "drizzle-orm";
@@ -9,151 +11,268 @@ import {
   AuthzError,
   assertPermission,
   bootstrapIfNeeded,
+  cancelBackupJob,
+  createDrill,
+  createIntegration,
+  createPolicy,
   createRestoreJob,
+  deleteIntegration,
   enqueueBackupJob,
+  exportFromRecoveryPoint,
+  getBackupJob,
+  getRecoveryPoint,
+  getRestore,
+  listBackupJobs,
+  listDrills,
+  listIntegrations,
+  listPolicies,
   listRecoveryPoints,
+  listRestores,
   previewRestore,
+  recordAudit,
   resolveSession,
+  retryBackupJob,
+  rotateIntegrationSecret,
+  setRecoveryPointProtection,
   signIn,
   signOut,
+  unauthorized,
+  updatePolicy,
+  validateIntegration,
   verifyManifest,
   type AuthUser,
+  type Permission,
 } from "@openlifeboat/core";
-import { createDb, auditEvents, backupJobs, backupPolicies, integrations, notifications, restoreJobs } from "@openlifeboat/db";
-import { encryptSecret } from "@openlifeboat/crypto";
-import { listConnectors, getConnector } from "@openlifeboat/connector-sdk";
+import {
+  auditEvents,
+  backupJobs,
+  backupManifests,
+  createDb,
+  integrations,
+  notifications,
+  recoveryDrills,
+  type Database,
+} from "@openlifeboat/db";
+import { listConnectors } from "@openlifeboat/connector-sdk";
 import { createCorrelationId, logger } from "@openlifeboat/observability";
-import { storageFromEnv } from "@openlifeboat/storage";
-import { createQueues } from "./queue.js";
+import { createQueues, type Queues } from "@openlifeboat/queue";
+import { storageFromEnv, type ObjectStorage } from "@openlifeboat/storage";
+import * as schemas from "./schemas.js";
+import { parse } from "./schemas.js";
 import "@openlifeboat/connector-fixture";
 import "@openlifeboat/connector-github";
 import "@openlifeboat/connector-postgresql";
 
 declare module "fastify" {
   interface FastifyRequest {
-    user?: AuthUser;
     correlationId: string;
   }
 }
 
 const SESSION_COOKIE = "olb_session";
+const HEALTH_TIMEOUT_MS = 3_000;
 
-export async function buildApp() {
-  const app = Fastify({ logger: false });
-  const db = createDb();
-  const storage = storageFromEnv();
-  const queues = createQueues();
+export type AppDependencies = {
+  db: Database;
+  storage: ObjectStorage;
+  queues: Pick<Queues, "jobs" | "connection" | "backupQueue" | "restoreQueue">;
+};
 
-  await app.register(cors, {
-    origin: process.env.WEB_ORIGIN ?? "http://localhost:5173",
-    credentials: true,
+async function succeeds(check: () => Promise<unknown>): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("timed out")), HEALTH_TIMEOUT_MS);
+    });
+    return (await Promise.race([check(), timeout])) !== false;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function buildApp(deps?: AppDependencies) {
+  const { db, storage, queues } = deps ?? { db: createDb(), storage: storageFromEnv(), queues: createQueues() };
+  const webOrigin = process.env.WEB_ORIGIN ?? "http://localhost:5173";
+  const app = Fastify({ logger: false, trustProxy: process.env.TRUST_PROXY === "true" });
+
+  // The error handler comes first so that it also covers the plugins below.
+  app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, req, reply) => {
+    if (err instanceof ApiError || err instanceof AuthzError) {
+      return reply.status(err.status).send({ code: err.code, message: err.message, status: err.status });
+    }
+    const status = err.statusCode ?? 500;
+    if (status >= 400 && status < 500) {
+      const code = status === 429 ? "RATE_LIMITED" : "BAD_REQUEST";
+      return reply.status(status).send({ code, message: err.message, status });
+    }
+    logger.error("unhandled error", { correlationId: req.correlationId, error: err.message });
+    return reply.status(500).send({
+      code: "INTERNAL_ERROR",
+      message: "Something went wrong. Please try again.",
+      status: 500,
+      correlationId: req.correlationId,
+    });
   });
-  await app.register(cookie, {
-    secret: process.env.SESSION_SECRET ?? "dev-session-secret",
+  app.setNotFoundHandler((_req, reply) =>
+    reply.status(404).send({ code: "NOT_FOUND", message: "This endpoint does not exist", status: 404 }),
+  );
+  // Clients commonly send a JSON content type on requests without a body.
+  app.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body, done) => {
+    if (body === "") return done(null, undefined);
+    try {
+      done(null, JSON.parse(body as string));
+    } catch {
+      done(new ApiError("INVALID_JSON", "The request body is not valid JSON", 400));
+    }
   });
+
+  app.addHook("onRequest", async (req, reply) => {
+    req.correlationId = createCorrelationId();
+    reply.header("x-correlation-id", req.correlationId);
+  });
+  // CSRF protection for the session cookie. Browsers always send Origin on cross-site writes.
+  app.addHook("onRequest", async (req) => {
+    if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return;
+    const origin = req.headers.origin;
+    const sameHost = origin === `${req.protocol}://${req.headers.host}`;
+    if ((origin && origin !== webOrigin && !sameHost) || (!origin && req.headers["sec-fetch-site"] === "cross-site")) {
+      throw new ApiError("ORIGIN_REJECTED", "This request came from an untrusted origin", 403);
+    }
+  });
+  app.addHook("onResponse", async (req, reply) => {
+    logger.info("request", {
+      correlationId: req.correlationId,
+      method: req.method,
+      route: req.routeOptions.url,
+      statusCode: reply.statusCode,
+      durationMs: Math.round(reply.elapsedTime),
+    });
+  });
+
+  await app.register(cors, { origin: webOrigin, credentials: true, methods: ["GET", "POST", "PATCH", "PUT", "DELETE"] });
+  await app.register(cookie);
+  await app.register(rateLimit, { max: 600, timeWindow: "1 minute" });
   await app.register(swagger, {
     openapi: {
       info: {
         title: "OpenLifeboat API",
-        version: "0.1.0",
+        version: "0.3.0",
         description: "Control plane API for backup, verification, and recovery",
       },
-      servers: [{ url: "/api/v1" }],
     },
   });
   await app.register(swaggerUi, { routePrefix: "/docs" });
 
   await bootstrapIfNeeded(db);
-
-  app.addHook("onRequest", async (req) => {
-    req.correlationId = createCorrelationId();
+  await storage.ensureBucket().catch((error: Error) => {
+    logger.warn("object storage is not ready", { error: error.message });
   });
 
-  app.setErrorHandler((err, req, reply) => {
-    if (err instanceof ApiError || err instanceof AuthzError) {
-      const status = "status" in err ? err.status : 403;
-      const code = "code" in err ? err.code : "FORBIDDEN";
-      return reply.status(status).send({ code, message: err.message, status });
-    }
-    logger.error("unhandled error", {
-      correlationId: req.correlationId,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return reply.status(500).send({
-      code: "INTERNAL_ERROR",
-      message: "Something went wrong. Please try again.",
-      status: 500,
-    });
-  });
-
-  async function requireUser(req: import("fastify").FastifyRequest): Promise<AuthUser> {
+  async function currentUser(req: FastifyRequest): Promise<AuthUser> {
     const token = req.cookies[SESSION_COOKIE];
-    if (!token) throw new ApiError("UNAUTHORIZED", "Authentication required", 401);
+    if (!token) throw unauthorized();
     const user = await resolveSession(token, db);
-    if (!user) throw new ApiError("UNAUTHORIZED", "Session expired or invalid", 401);
-    req.user = user;
+    if (!user) throw unauthorized("Session expired or invalid");
     return user;
   }
+  async function authorize(req: FastifyRequest, permission: Permission) {
+    const user = await currentUser(req);
+    assertPermission(user.role, permission, user.canRestore);
+    return { user, actor: { organizationId: user.organizationId, actorId: user.id } };
+  }
+  // A lost message is not a lost job: maintenance announces jobs that stay queued.
+  async function announce(send: Promise<void>, target: string) {
+    await send.catch((error: Error) => logger.error("could not enqueue; will retry", { target, error: error.message }));
+  }
 
-  app.get("/api/v1/health", async () => {
-    let database = false;
-    let objectStorage = false;
-    let redis = false;
-    try {
-      await db.execute(sql`select 1`);
-      database = true;
-    } catch {
-      database = false;
-    }
-    try {
-      objectStorage = await storage.healthCheck();
-    } catch {
-      objectStorage = false;
-    }
-    try {
-      const pong = await queues.connection.ping();
-      redis = pong === "PONG";
-    } catch {
-      redis = false;
-    }
-    const ok = database && redis;
-    return {
-      status: ok ? "ok" : "degraded",
-      checks: { database, redis, objectStorage },
-    };
+  async function checkHealth() {
+    const [database, redis, objectStorage] = await Promise.all([
+      succeeds(() => db.execute(sql`select 1`)),
+      succeeds(() => queues.connection.ping()),
+      succeeds(() => storage.healthCheck()),
+    ]);
+    const ok = database && redis && objectStorage;
+    return { ok, body: { status: ok ? "ok" : "degraded", checks: { database, redis, objectStorage } } };
+  }
+  app.get("/api/v1/health", async () => (await checkHealth()).body);
+  app.get("/api/v1/ready", async (_req, reply) => {
+    const { ok, body } = await checkHealth();
+    return reply.status(ok ? 200 : 503).send(body);
   });
 
-  app.post("/api/v1/auth/sign-in", async (req, reply) => {
-    const body = req.body as { email?: string; password?: string };
-    if (!body.email || !body.password) {
-      throw new ApiError("VALIDATION_ERROR", "Email and password are required", 400);
-    }
-    const result = await signIn(body.email, body.password, db);
-    if (!result) throw new ApiError("INVALID_CREDENTIALS", "Email or password is incorrect", 401);
-    reply.setCookie(SESSION_COOKIE, result.token, {
-      path: "/",
-      httpOnly: true,
-      sameSite: "lax",
-      secure: process.env.NODE_ENV === "production",
-      maxAge: 60 * 60 * 24 * 7,
-    });
-    return { user: result.user };
+  app.get("/api/v1/metrics", async (req, reply) => {
+    const expected = process.env.METRICS_TOKEN;
+    if (!expected) throw new ApiError("NOT_FOUND", "Metrics are disabled. Set METRICS_TOKEN to enable them", 404);
+    const given = Buffer.from(req.headers.authorization ?? "");
+    const wanted = Buffer.from(`Bearer ${expected}`);
+    if (given.length !== wanted.length || !timingSafeEqual(given, wanted)) throw unauthorized("A valid metrics token is required");
+
+    const [byStatus, byVerification, [totals], waiting, workers] = await Promise.all([
+      db.select({ status: backupJobs.status, count: sql<number>`count(*)::int` }).from(backupJobs).groupBy(backupJobs.status),
+      db
+        .select({ status: backupManifests.verificationStatus, count: sql<number>`count(*)::int` })
+        .from(backupManifests)
+        .groupBy(backupManifests.verificationStatus),
+      db
+        .select({
+          seconds: sql<number>`coalesce(sum(extract(epoch from ${backupJobs.finishedAt} - ${backupJobs.startedAt})), 0)::float8`,
+        })
+        .from(backupJobs)
+        .where(eq(backupJobs.status, "succeeded")),
+      Promise.all([queues.backupQueue, queues.restoreQueue].map((q) => q.getJobCountByTypes("waiting", "delayed"))),
+      queues.backupQueue.getWorkersCount(),
+    ]);
+    const lines = [
+      "# TYPE openlifeboat_backup_jobs gauge",
+      ...byStatus.map((r) => `openlifeboat_backup_jobs{status="${r.status}"} ${r.count}`),
+      "# TYPE openlifeboat_recovery_points gauge",
+      ...byVerification.map((r) => `openlifeboat_recovery_points{verification="${r.status}"} ${r.count}`),
+      "# TYPE openlifeboat_successful_backup_seconds_sum gauge",
+      `openlifeboat_successful_backup_seconds_sum ${totals.seconds}`,
+      "# TYPE openlifeboat_queue_depth gauge",
+      `openlifeboat_queue_depth{queue="backup"} ${waiting[0]}`,
+      `openlifeboat_queue_depth{queue="restore"} ${waiting[1]}`,
+      "# TYPE openlifeboat_workers gauge",
+      `openlifeboat_workers ${workers}`,
+    ];
+    return reply.type("text/plain; version=0.0.4").send(`${lines.join("\n")}\n`);
   });
 
+  app.post(
+    "/api/v1/auth/sign-in",
+    { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } },
+    async (req, reply) => {
+      const body = parse(schemas.signInBody, req.body);
+      const result = await signIn(body.email, body.password, db);
+      if (!result) throw new ApiError("INVALID_CREDENTIALS", "Email or password is incorrect", 401);
+      await recordAudit(db, {
+        organizationId: result.user.organizationId,
+        actorId: result.user.id,
+        action: "auth.signed_in",
+        outcome: "success",
+      });
+      reply.setCookie(SESSION_COOKIE, result.token, {
+        path: "/",
+        httpOnly: true,
+        sameSite: "lax",
+        secure: process.env.NODE_ENV === "production",
+        maxAge: 60 * 60 * 24 * 7,
+      });
+      return { user: result.user };
+    },
+  );
   app.post("/api/v1/auth/sign-out", async (req, reply) => {
     const token = req.cookies[SESSION_COOKIE];
     if (token) await signOut(token, db);
     reply.clearCookie(SESSION_COOKIE, { path: "/" });
     return { ok: true };
   });
-
-  app.get("/api/v1/auth/me", async (req) => {
-    const user = await requireUser(req);
-    return { user };
-  });
+  app.get("/api/v1/auth/me", async (req) => ({ user: await currentUser(req) }));
 
   app.get("/api/v1/connectors", async (req) => {
-    await requireUser(req);
+    await currentUser(req);
     return {
       connectors: listConnectors().map((c) => ({
         id: c.id,
@@ -161,258 +280,165 @@ export async function buildApp() {
         displayName: c.displayName,
         capabilities: c.getCapabilities(),
         configSchema: c.configSchema,
+        drill: { supported: Boolean(c.drill), blocker: c.drillBlocker?.() ?? null },
       })),
     };
   });
 
   app.get("/api/v1/integrations", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "integration:read", user.canRestore);
-    const rows = await db
-      .select({
-        id: integrations.id,
-        connectorId: integrations.connectorId,
-        displayName: integrations.displayName,
-        status: integrations.status,
-        config: integrations.config,
-        createdAt: integrations.createdAt,
-      })
-      .from(integrations)
-      .where(eq(integrations.organizationId, user.organizationId));
-    return { integrations: rows };
+    const { user } = await authorize(req, "integration:read");
+    return { integrations: await listIntegrations(db, user.organizationId) };
   });
-
   app.post("/api/v1/integrations", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "integration:write", user.canRestore);
-    const body = req.body as {
-      connectorId?: string;
-      displayName?: string;
-      secret?: string;
-      config?: Record<string, unknown>;
-    };
-    if (!body.connectorId || !body.displayName || !body.secret) {
-      throw new ApiError("VALIDATION_ERROR", "connectorId, displayName, and secret are required", 400);
-    }
-    const connector = getConnector(body.connectorId);
-    if (!connector) throw new ApiError("CONNECTOR_NOT_FOUND", "Connector is not installed", 404);
-
-    const [row] = await db
-      .insert(integrations)
-      .values({
-        organizationId: user.organizationId,
-        connectorId: body.connectorId,
-        displayName: body.displayName,
-        encryptedSecret: encryptSecret(body.secret),
-        config: body.config ?? {},
-      })
-      .returning({
-        id: integrations.id,
-        connectorId: integrations.connectorId,
-        displayName: integrations.displayName,
-        status: integrations.status,
-        createdAt: integrations.createdAt,
-      });
-
-    return { integration: row };
+    const { actor } = await authorize(req, "integration:write");
+    return { integration: await createIntegration(db, { ...actor, ...parse(schemas.createIntegrationBody, req.body) }) };
   });
-
   app.post("/api/v1/integrations/:id/validate", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "integration:write", user.canRestore);
-    const { id } = req.params as { id: string };
-    const [integration] = await db
-      .select()
-      .from(integrations)
-      .where(and(eq(integrations.id, id), eq(integrations.organizationId, user.organizationId)))
-      .limit(1);
-    if (!integration) throw new ApiError("INTEGRATION_NOT_FOUND", "Integration was not found", 404);
-    const connector = getConnector(integration.connectorId);
-    if (!connector) throw new ApiError("CONNECTOR_NOT_FOUND", "Connector is not installed", 404);
-    const { decryptSecret } = await import("@openlifeboat/crypto");
-    const result = await connector.validateConnection(integration.config, decryptSecret(integration.encryptedSecret));
-    return result;
+    const { actor } = await authorize(req, "integration:write");
+    return validateIntegration(db, { ...actor, ...parse(schemas.idParams, req.params) });
   });
-
-  app.post("/api/v1/backup-policies", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "backup:write", user.canRestore);
-    const body = req.body as {
-      integrationId?: string;
-      name?: string;
-      resourceScope?: Record<string, unknown>;
-      scheduleCron?: string;
-      retentionDays?: number;
-    };
-    if (!body.integrationId || !body.name) {
-      throw new ApiError("VALIDATION_ERROR", "integrationId and name are required", 400);
-    }
-    const [policy] = await db
-      .insert(backupPolicies)
-      .values({
-        organizationId: user.organizationId,
-        integrationId: body.integrationId,
-        name: body.name,
-        resourceScope: body.resourceScope ?? {},
-        scheduleCron: body.scheduleCron,
-        retentionDays: body.retentionDays ?? 30,
-      })
-      .returning();
-    return { policy };
+  app.put("/api/v1/integrations/:id/secret", async (req) => {
+    const { actor } = await authorize(req, "integration:write");
+    const { id } = parse(schemas.idParams, req.params);
+    const { secret } = parse(schemas.rotateSecretBody, req.body);
+    return { integration: await rotateIntegrationSecret(db, { ...actor, id, secret }) };
+  });
+  app.delete("/api/v1/integrations/:id", async (req) => {
+    const { actor } = await authorize(req, "integration:write");
+    await deleteIntegration(db, { ...actor, ...parse(schemas.idParams, req.params) });
+    return { ok: true };
   });
 
   app.get("/api/v1/backup-policies", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "backup:read", user.canRestore);
-    const policies = await db
-      .select()
-      .from(backupPolicies)
-      .where(eq(backupPolicies.organizationId, user.organizationId));
-    return { policies };
+    const { user } = await authorize(req, "backup:read");
+    return { policies: await listPolicies(db, user.organizationId) };
+  });
+  app.post("/api/v1/backup-policies", async (req) => {
+    const { actor } = await authorize(req, "backup:write");
+    return { policy: await createPolicy(db, { ...actor, ...parse(schemas.createPolicyBody, req.body) }) };
+  });
+  app.patch("/api/v1/backup-policies/:id", async (req) => {
+    const { user, actor } = await authorize(req, "backup:write");
+    const { id } = parse(schemas.idParams, req.params);
+    const changes = parse(schemas.updatePolicyBody, req.body);
+    if (changes.retentionDays !== undefined) assertPermission(user.role, "retention:write", user.canRestore);
+    return { policy: await updatePolicy(db, { ...actor, id, changes }) };
   });
 
   app.get("/api/v1/backup-jobs", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "backup:read", user.canRestore);
-    const jobs = await db
-      .select()
-      .from(backupJobs)
-      .where(eq(backupJobs.organizationId, user.organizationId))
-      .orderBy(desc(backupJobs.createdAt));
-    return { jobs };
+    const { user } = await authorize(req, "backup:read");
+    return listBackupJobs(db, user.organizationId, parse(schemas.jobsQuery, req.query));
   });
-
   app.post("/api/v1/backup-jobs", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "backup:write", user.canRestore);
-    const body = req.body as { integrationId?: string; policyId?: string };
-    if (!body.integrationId) throw new ApiError("VALIDATION_ERROR", "integrationId is required", 400);
-    const job = await enqueueBackupJob(db, {
-      organizationId: user.organizationId,
-      integrationId: body.integrationId,
-      policyId: body.policyId,
-      actorId: user.id,
-    });
-    await queues.backupQueue.add("backup", { jobId: job.id }, { jobId: job.id, removeOnComplete: 100, removeOnFail: 100 });
+    const { actor } = await authorize(req, "backup:write");
+    const job = await enqueueBackupJob(db, { ...actor, ...parse(schemas.createBackupBody, req.body) });
+    await announce(queues.jobs.enqueueBackup(job.id, job.attempt), job.id);
     return { job };
   });
-
   app.get("/api/v1/backup-jobs/:id", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "backup:read", user.canRestore);
-    const { id } = req.params as { id: string };
-    const [job] = await db
-      .select()
-      .from(backupJobs)
-      .where(and(eq(backupJobs.id, id), eq(backupJobs.organizationId, user.organizationId)))
-      .limit(1);
-    if (!job) throw new ApiError("BACKUP_JOB_NOT_FOUND", "Backup job was not found", 404);
-    return { job };
+    const { user } = await authorize(req, "backup:read");
+    return { job: await getBackupJob(db, user.organizationId, parse(schemas.idParams, req.params).id) };
   });
-
   app.post("/api/v1/backup-jobs/:id/cancel", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "backup:cancel", user.canRestore);
-    const { id } = req.params as { id: string };
-    const [job] = await db
-      .select()
-      .from(backupJobs)
-      .where(and(eq(backupJobs.id, id), eq(backupJobs.organizationId, user.organizationId)))
-      .limit(1);
-    if (!job) throw new ApiError("BACKUP_JOB_NOT_FOUND", "Backup job was not found", 404);
-    if (!["queued", "running", "verification_pending"].includes(job.status)) {
-      throw new ApiError("JOB_NOT_CANCELLABLE", "This job cannot be cancelled", 400);
-    }
-    const [updated] = await db
-      .update(backupJobs)
-      .set({ status: "cancelled", finishedAt: new Date() })
-      .where(eq(backupJobs.id, id))
-      .returning();
-    return { job: updated };
+    const { actor } = await authorize(req, "backup:cancel");
+    return { job: await cancelBackupJob(db, { ...actor, ...parse(schemas.idParams, req.params) }) };
+  });
+  app.post("/api/v1/backup-jobs/:id/retry", async (req) => {
+    const { actor } = await authorize(req, "backup:write");
+    const job = await retryBackupJob(db, { ...actor, ...parse(schemas.idParams, req.params) });
+    await announce(queues.jobs.enqueueBackup(job.id, job.attempt), job.id);
+    return { job };
   });
 
   app.post("/api/v1/manifests/:id/verify", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "backup:write", user.canRestore);
-    const { id } = req.params as { id: string };
-    const run = await verifyManifest(db, storage, id);
-    return { verification: run };
+    const { user, actor } = await authorize(req, "backup:write");
+    const { id } = parse(schemas.idParams, req.params);
+    const verification = await verifyManifest(db, storage, user.organizationId, id);
+    await recordAudit(db, {
+      ...actor,
+      action: "recovery_point.verified",
+      target: id,
+      outcome: verification.status === "passed" ? "success" : "failure",
+    });
+    return { verification };
   });
 
   app.get("/api/v1/recovery-points", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "backup:read", user.canRestore);
-    const points = await listRecoveryPoints(db, user.organizationId);
-    return { recoveryPoints: points };
+    const { user } = await authorize(req, "backup:read");
+    return { recoveryPoints: await listRecoveryPoints(db, user.organizationId, parse(schemas.page, req.query)) };
+  });
+  app.get("/api/v1/recovery-points/:id", async (req) => {
+    const { user } = await authorize(req, "backup:read");
+    return { recoveryPoint: await getRecoveryPoint(db, user.organizationId, parse(schemas.idParams, req.params).id) };
+  });
+  app.patch("/api/v1/recovery-points/:id", async (req) => {
+    const { actor } = await authorize(req, "retention:write");
+    const { id } = parse(schemas.idParams, req.params);
+    const body = parse(schemas.protectionBody, req.body);
+    return { recoveryPoint: await setRecoveryPointProtection(db, { ...actor, id, protected: body.protected }) };
+  });
+  app.get("/api/v1/recovery-points/:id/drills", async (req) => {
+    const { user } = await authorize(req, "backup:read");
+    return { drills: await listDrills(db, user.organizationId, parse(schemas.idParams, req.params).id) };
+  });
+  app.post("/api/v1/recovery-points/:id/drills", async (req) => {
+    const { actor } = await authorize(req, "backup:write");
+    const drill = await createDrill(db, { ...actor, manifestId: parse(schemas.idParams, req.params).id });
+    await announce(queues.jobs.enqueueDrill(drill.id), drill.id);
+    return { drill };
+  });
+  function sendDownload(reply: FastifyReply, file: { fileName: string; data: Buffer }) {
+    return reply
+      .type("application/octet-stream")
+      .header("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(file.fileName)}`)
+      .header("x-content-type-options", "nosniff")
+      .header("cache-control", "no-store")
+      .send(file.data);
+  }
+  app.get("/api/v1/recovery-points/:id/manifest", async (req, reply) => {
+    const { actor } = await authorize(req, "backup:export");
+    return sendDownload(reply, await exportFromRecoveryPoint(db, storage, { ...actor, ...parse(schemas.idParams, req.params) }));
+  });
+  app.get("/api/v1/recovery-points/:id/artifacts/:artifactId", async (req, reply) => {
+    const { actor } = await authorize(req, "backup:export");
+    return sendDownload(reply, await exportFromRecoveryPoint(db, storage, { ...actor, ...parse(schemas.artifactParams, req.params) }));
   });
 
   app.post("/api/v1/restores/preview", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "restore:preview", user.canRestore);
-    const body = req.body as { manifestId?: string; destination?: Record<string, unknown> };
-    if (!body.manifestId) throw new ApiError("VALIDATION_ERROR", "manifestId is required", 400);
-    const preview = await previewRestore(db, {
-      organizationId: user.organizationId,
-      manifestId: body.manifestId,
-      destination: body.destination ?? {},
-    });
-    return { preview };
+    const { user } = await authorize(req, "restore:preview");
+    const body = parse(schemas.previewRestoreBody, req.body);
+    return { preview: await previewRestore(db, { organizationId: user.organizationId, ...body }) };
   });
-
   app.post("/api/v1/restores", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "restore:execute", user.canRestore);
-    const body = req.body as {
-      manifestId?: string;
-      scope?: Record<string, unknown>;
-      destination?: Record<string, unknown>;
-      confirmation?: string;
-    };
-    if (!body.manifestId || !body.confirmation) {
-      throw new ApiError("VALIDATION_ERROR", "manifestId and confirmation are required", 400);
-    }
-    const restore = await createRestoreJob(db, {
-      organizationId: user.organizationId,
-      manifestId: body.manifestId,
-      actorId: user.id,
-      scope: body.scope ?? {},
-      destination: body.destination ?? {},
-      confirmation: body.confirmation,
-    });
-    await queues.restoreQueue.add(
-      "restore",
-      { restoreId: restore.id },
-      { jobId: restore.id, removeOnComplete: 100, removeOnFail: 100 },
-    );
+    const { actor } = await authorize(req, "restore:execute");
+    const restore = await createRestoreJob(db, { ...actor, ...parse(schemas.createRestoreBody, req.body) });
+    await announce(queues.jobs.enqueueRestore(restore.id), restore.id);
     return { restore };
   });
-
   app.get("/api/v1/restores", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "restore:preview", user.canRestore);
-    const rows = await db
-      .select()
-      .from(restoreJobs)
-      .where(eq(restoreJobs.organizationId, user.organizationId))
-      .orderBy(desc(restoreJobs.createdAt));
-    return { restores: rows };
+    const { user } = await authorize(req, "restore:preview");
+    return { restores: await listRestores(db, user.organizationId, parse(schemas.page, req.query)) };
+  });
+  app.get("/api/v1/restores/:id", async (req) => {
+    const { user } = await authorize(req, "restore:preview");
+    return { restore: await getRestore(db, user.organizationId, parse(schemas.idParams, req.params).id) };
   });
 
   app.get("/api/v1/audit-events", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "audit:read", user.canRestore);
+    const { user } = await authorize(req, "audit:read");
+    const { limit, offset } = parse(schemas.page, req.query);
     const events = await db
       .select()
       .from(auditEvents)
       .where(eq(auditEvents.organizationId, user.organizationId))
-      .orderBy(desc(auditEvents.createdAt))
-      .limit(200);
+      .orderBy(desc(auditEvents.createdAt), desc(auditEvents.id))
+      .limit(limit)
+      .offset(offset);
     return { events };
   });
 
   app.get("/api/v1/notifications", async (req) => {
-    const user = await requireUser(req);
-    assertPermission(user.role, "notification:read", user.canRestore);
+    const { user } = await authorize(req, "notification:read");
     const rows = await db
       .select()
       .from(notifications)
@@ -423,28 +449,30 @@ export async function buildApp() {
   });
 
   app.get("/api/v1/setup", async (req) => {
-    const user = await requireUser(req);
-    const [integrationCount] = await db
-      .select()
-      .from(integrations)
-      .where(eq(integrations.organizationId, user.organizationId))
-      .limit(1);
-    const [jobCount] = await db
-      .select()
-      .from(backupJobs)
-      .where(eq(backupJobs.organizationId, user.organizationId))
-      .limit(1);
+    const user = await currentUser(req);
+    const [[integration], [job], [verified], [tested]] = await Promise.all([
+      db.select({ id: integrations.id }).from(integrations).where(eq(integrations.organizationId, user.organizationId)).limit(1),
+      db.select({ id: backupJobs.id }).from(backupJobs).where(eq(backupJobs.organizationId, user.organizationId)).limit(1),
+      db
+        .select({ id: backupManifests.id })
+        .from(backupManifests)
+        .where(and(eq(backupManifests.organizationId, user.organizationId), eq(backupManifests.verificationStatus, "passed")))
+        .limit(1),
+      db
+        .select({ id: recoveryDrills.id })
+        .from(recoveryDrills)
+        .where(and(eq(recoveryDrills.organizationId, user.organizationId), eq(recoveryDrills.status, "passed")))
+        .limit(1),
+    ]);
     return {
       checklist: [
         { id: "account", label: "Sign in to your organization", done: true },
-        { id: "integration", label: "Connect a supported integration", done: Boolean(integrationCount) },
-        { id: "backup", label: "Run a manual test backup", done: Boolean(jobCount) },
-        { id: "verify", label: "Confirm integrity verification passed", done: false },
+        { id: "integration", label: "Connect a supported integration", done: Boolean(integration) },
+        { id: "backup", label: "Run a manual test backup", done: Boolean(job) },
+        { id: "verify", label: "Confirm integrity verification passed", done: Boolean(verified) },
+        { id: "drill", label: "Prove a backup restores with a recovery drill", done: Boolean(tested) },
       ],
-      organization: {
-        id: user.organizationId,
-        name: user.organizationName,
-      },
+      organization: { id: user.organizationId, name: user.organizationName },
     };
   });
 
