@@ -27,8 +27,10 @@ function context(resourceScope: Record<string, unknown> = {}) {
     resourceScope,
     reportProgress: async () => {},
     writeArtifact: async (a) => {
-      written.set(a.relativePath, String(a.data));
-      raw.set(a.relativePath, a.data as Buffer);
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of Buffer.isBuffer(a.data) ? [a.data] : a.data) chunks.push(chunk);
+      raw.set(a.relativePath, Buffer.concat(chunks));
+      written.set(a.relativePath, String(raw.get(a.relativePath)));
       return { storageKey: a.relativePath, sizeBytes: 1, checksum: "x" };
     },
   };
@@ -99,7 +101,10 @@ describe("github connector", () => {
     mockGitHub((path) => (path.endsWith("/readme") ? { status: 404 } : { body: { default_branch: "trunk" } }));
     const { ctx, raw } = context({ repos: ["a/one"] });
     const { resources } = await githubConnector.backup({}, "t", ctx);
-    const drill = () => githubConnector.drill!({ drillId: "d", resources, readArtifact: async (p) => raw.get(p)! });
+    const drill = () =>
+      githubConnector.drill!({
+        drillId: "d", resources, readArtifact: async (p) => raw.get(p)!, openArtifact: async function* (p) { yield raw.get(p)!; },
+      });
     expect(await drill()).toEqual([{ name: "a/one (code)", ok: true, detail: "3 of 3 branches and tags, 2 commits" }]);
 
     const refs = JSON.parse(raw.get("a__one/refs.json")!.toString());

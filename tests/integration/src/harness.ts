@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe } from "vitest";
 import postgres from "postgres";
 import { createDb, integrations, memberships, organizations, runMigrations, users, type Database } from "@openlifeboat/db";
-import { encryptSecret } from "@openlifeboat/crypto";
+import { decryptStream, encryptSecret, encryptStream } from "@openlifeboat/crypto";
 import { registerConnector, type BackupContext, type BackupResult } from "@openlifeboat/connector-sdk";
 import type { JobQueue, Role } from "@openlifeboat/core";
 import { createMemoryStorage } from "@openlifeboat/storage";
@@ -122,3 +122,14 @@ registerConnector({
   enumerateResources: async () => [{ type: "item", id: "one" }],
   backup: (config, _secret, ctx) => (scripts.get(String(config.script)) ?? captureOne)(ctx),
 });
+
+async function collect(source: AsyncIterable<Uint8Array>): Promise<Buffer> {
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of source) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+async function* once(data: Buffer) {
+  yield data;
+}
+export const encrypted = (data: Buffer) => collect(encryptStream(once(data)));
+export const decrypted = (data: Buffer) => collect(decryptStream(once(data)));

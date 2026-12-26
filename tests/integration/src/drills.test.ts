@@ -16,7 +16,7 @@ import {
 import { backupManifests, notifications, recoveryDrills } from "@openlifeboat/db";
 import "@openlifeboat/connector-fixture";
 import "@openlifeboat/connector-postgresql";
-import { addIntegration, createDatabase, createTenant, describeWithDatabase, useContext } from "./harness.js";
+import { addIntegration, createDatabase, createTenant, describeWithDatabase, encrypted, useContext } from "./harness.js";
 
 describeWithDatabase("recovery drills", () => {
   const ctx = useContext();
@@ -72,8 +72,8 @@ describeWithDatabase("recovery drills", () => {
     const { backupArtifacts } = await import("@openlifeboat/db");
     const { sha256Hex } = await import("@openlifeboat/crypto");
     // Intact according to its checksum, but not restorable: exactly what verification cannot see.
-    const broken = Buffer.from("create table a (id int);\ncreate table a (id int);\n");
-    const key = [...ctx.storage.store.keys()].find((k) => k.includes(job.id) && k.endsWith("dump.sql"))!;
+    const broken = await encrypted(Buffer.from("create table a (id int);\ncreate table a (id int);\n"));
+    const key = [...ctx.storage.store.keys()].find((k) => k.includes(job.id) && k.endsWith("dump.sql.enc"))!;
     ctx.storage.store.set(key, broken);
     await ctx.db.update(backupArtifacts).set({ checksum: sha256Hex(broken) }).where(eq(backupArtifacts.storageKey, key));
     const drill = await createDrill(ctx.db, { ...tenant, manifestId });

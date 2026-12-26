@@ -13,6 +13,8 @@ export type AuthUser = {
   organizationName: string;
   role: Role;
   canRestore: boolean;
+  /** Nothing else is allowed until a generated password has been replaced. */
+  mustChangePassword: boolean;
 };
 
 export async function hashPassword(password: string): Promise<string> {
@@ -35,7 +37,7 @@ export async function resetPassword(db: Database, email: string, newPassword: st
   return db.transaction(async (tx) => {
     const [user] = await tx
       .update(users)
-      .set({ passwordHash })
+      .set({ passwordHash, mustChangePassword: false })
       .where(eq(users.email, email.trim().toLowerCase()))
       .returning({ id: users.id });
     if (!user) return false;
@@ -134,6 +136,7 @@ export async function signIn(
       organizationName: membership.organizationName,
       role: membership.role as Role,
       canRestore: membership.canRestore,
+      mustChangePassword: row.mustChangePassword,
     },
   };
 }
@@ -155,6 +158,7 @@ export async function resolveSession(token: string, db: Database = createDb()): 
       id: users.id,
       email: users.email,
       displayName: users.displayName,
+      mustChangePassword: users.mustChangePassword,
       organizationId: memberships.organizationId,
       organizationName: organizations.name,
       role: memberships.role,

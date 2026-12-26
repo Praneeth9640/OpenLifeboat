@@ -41,6 +41,8 @@ See per-connector READMEs under `connectors/*/README.md`.
   makes the backup partial.
 - Throw `ConnectorError` with the right class. Only `transient` and `rate_limit` are retried; pass `retryAfterMs` when the
   provider gives one. `auth` marks the integration as needing a new credential.
+- Pass a stream to `ctx.writeArtifact` for anything that can be large, and let the stream throw if the source fails. Then
+  the artifact is not stored. Encryption and checksums are done for you.
 - Pass `ctx.signal` to requests and child processes so that jobs can be cancelled, and call `ctx.reportProgress` often.
 - Declare every config field in `configSchema`. Undeclared fields are rejected, and config is stored in plaintext, so
   anything secret belongs in the integration secret.
@@ -56,5 +58,7 @@ See per-connector READMEs under `connectors/*/README.md`.
 ## Rules for `restore`
 
 - List problems that must stop the restore in `blockers` of `previewRestore`.
+- Read large artifacts with `ctx.openArtifact`. A damaged artifact makes the stream throw before its last chunk, so do not
+  commit anything until the stream has ended without an error.
 - Never overwrite silently: fail on a conflict unless `destination.overwrite` is set.
 - Report `validationStatus: "passed"` only if the restored data was read back and compared; otherwise use `unknown`.

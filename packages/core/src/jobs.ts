@@ -13,12 +13,13 @@ import { ConnectorError, getConnector } from "@openlifeboat/connector-sdk";
 import {
   buildManifest,
   validateManifest,
-  verifyArtifactBuffer,
   type BackupManifestDocument,
   type VerificationFinding,
 } from "@openlifeboat/manifest";
-import { ObjectNotFoundError, type ObjectStorage } from "@openlifeboat/storage";
+import type { ObjectStorage } from "@openlifeboat/storage";
 import { logger, redactText } from "@openlifeboat/observability";
+import { artifactKeyId, ENCRYPTION_FORMAT } from "@openlifeboat/crypto";
+import { checkStored, readArtifact, StorageUnavailable, storeEncrypted } from "./artifacts.js";
 import { ApiError, badRequest, conflict, notFound } from "./errors.js";
 import { recordAudit } from "./audit.js";
 import { findIntegration, integrationSecret } from "./integrations.js";
@@ -26,6 +27,8 @@ import { notifyOrg } from "./notify.js";
 
 export const MAX_BACKUP_ATTEMPTS = 3;
 export const HEARTBEAT_INTERVAL_MS = 5_000;
+/** Marks stored objects that need the encryption key, for people who look into the storage. */
+const ENCRYPTED_SUFFIX = ".enc";
 const BASE_RETRY_DELAY_MS = 5_000;
 const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
 
@@ -41,7 +44,6 @@ export type BackupOutcome =
 
 class JobCancelled extends Error {}
 class OwnershipLost extends Error {}
-class StorageUnavailable extends Error {}
 
 /** Queue message id. The attempt is part of it, so enqueueing the same attempt twice is harmless. */
 export function backupMessageId(jobId: string, attempt: number): string {
@@ -342,7 +344,7 @@ export async function runBackupJob(db: Database, storage: ObjectStorage, jobId: 
       throw new StorageUnavailable(safeErrorMessage(error, "Storage is unavailable"));
     });
 
-    const artifacts: BackupManifestDocument["artifacts"] = [];
+    const artifacts: Array<{ relativePath: string } & Awaited<ReturnType<typeof storeEncrypted>>> = [];
     const paths = new Set<string>();
     const result = await connector.backup(integration.config, integrationSecret(integration), {
       jobId,
@@ -355,19 +357,9 @@ export async function runBackupJob(db: Database, storage: ObjectStorage, jobId: 
       writeArtifact: async (artifact) => {
         controller.signal.throwIfAborted();
         assertSafeArtifactPath(artifact.relativePath, paths);
-        let buffer: Buffer;
-        if (Buffer.isBuffer(artifact.data)) buffer = artifact.data;
-        else {
-          const chunks: Buffer[] = [];
-          for await (const chunk of artifact.data) chunks.push(chunk);
-          buffer = Buffer.concat(chunks);
-        }
-        const storageKey = prefix + artifact.relativePath;
-        const written = await storage.putObject(storageKey, buffer, artifact.contentType).catch((error) => {
-          throw new StorageUnavailable(safeErrorMessage(error, "Storage is unavailable"));
-        });
-        artifacts.push({ relativePath: artifact.relativePath, storageKey, ...written, checksumAlgorithm: "sha256" });
-        return { storageKey, ...written };
+        const written = await storeEncrypted(storage, prefix + artifact.relativePath + ENCRYPTED_SUFFIX, artifact.data, controller.signal);
+        artifacts.push({ relativePath: artifact.relativePath, ...written });
+        return written;
       },
     });
     controller.signal.throwIfAborted();
@@ -386,20 +378,23 @@ export async function runBackupJob(db: Database, storage: ObjectStorage, jobId: 
       sourceIdentity: `${connector.id}:${integration.id}`,
       createdAt: new Date().toISOString(),
       resources: result.resources.map((r) => ({ type: r.type, id: r.id, name: r.name, artifactPath: r.artifactPath })),
-      artifacts,
-      encryptionMetadata: { atRest: "storage-provider" },
+      artifacts: artifacts.map(({ relativePath, storageKey, sizeBytes, checksum, encryption }) => ({
+        relativePath,
+        storageKey,
+        sizeBytes,
+        checksum,
+        checksumAlgorithm: "sha256",
+        contentChecksum: encryption.contentChecksum,
+      })),
+      encryptionMetadata: { format: ENCRYPTION_FORMAT, keyId: artifactKeyId() },
       completionStatus: result.failed?.length ? "partial" : result.completionStatus,
       failedResources: (result.failed ?? []).map(({ type, id, name, reason }) => ({ type, id, name, reason: redactText(reason) })),
       skippedResources: (result.skipped ?? []).map(({ type, id, name, reason }) => ({ type, id, name, reason: redactText(reason) })),
     });
     const validation = validateManifest(document);
     if (!validation.ok) throw new ApiError("MANIFEST_INVALID", validation.errors.join("; "), 500);
-    const documentKey = `${prefix}manifest.json`;
-    const stored = await storage
-      .putObject(documentKey, Buffer.from(JSON.stringify(document, null, 2)), "application/json")
-      .catch((error) => {
-        throw new StorageUnavailable(safeErrorMessage(error, "Storage is unavailable"));
-      });
+    const documentKey = `${prefix}manifest.json${ENCRYPTED_SUFFIX}`;
+    const stored = await storeEncrypted(storage, documentKey, Buffer.from(JSON.stringify(document, null, 2)));
 
     await db.transaction(async (tx) => {
       const [row] = await tx
@@ -426,15 +421,17 @@ export async function runBackupJob(db: Database, storage: ObjectStorage, jobId: 
           ]),
           completionStatus: document.completionStatus,
           documentKey,
+          encryptionMetadata: stored.encryption,
         })
         .returning({ id: backupManifests.id });
       await tx.insert(backupArtifacts).values(
-        artifacts.map(({ relativePath, storageKey, sizeBytes, checksum }) => ({
+        artifacts.map(({ relativePath, storageKey, sizeBytes, checksum, encryption }) => ({
           manifestId: manifest.id,
           relativePath,
           storageKey,
           sizeBytes,
           checksum,
+          encryptionMetadata: encryption,
         })),
       );
     });
@@ -446,6 +443,15 @@ export async function runBackupJob(db: Database, storage: ObjectStorage, jobId: 
     clearInterval(timer);
   }
   return finishVerification(db, storage, jobId);
+}
+
+export async function sourceName(db: DbExecutor, job: { integrationId: string }): Promise<string> {
+  const [row] = await db
+    .select({ name: integrations.displayName })
+    .from(integrations)
+    .where(eq(integrations.id, job.integrationId))
+    .limit(1);
+  return row ? `"${row.name}"` : "a deleted integration";
 }
 
 async function handleBackupFailure(
@@ -514,7 +520,7 @@ async function handleBackupFailure(
     .where(owned)
     .returning({ id: backupJobs.id });
   if (!failed) return { status: "skipped" };
-  await notifyOrg(db, job.organizationId, "backup.failed", `Backup job ${job.id} failed`, errorMessage);
+  await notifyOrg(db, job.organizationId, "backup.failed", `Backup of ${await sourceName(db, job)} failed`, `${errorMessage}\nJob ${job.id}`);
   return { status: "failed" };
 }
 
@@ -531,6 +537,13 @@ export async function finishVerification(db: Database, storage: ObjectStorage, j
     .limit(1);
   if (!row) return { status: "skipped" };
 
+  // Reading a large backup again takes a while. Without a heartbeat, maintenance would start over.
+  const timer = setInterval(() => {
+    db.update(backupJobs)
+      .set({ heartbeatAt: new Date() })
+      .where(and(eq(backupJobs.id, jobId), eq(backupJobs.status, "verification_pending")))
+      .catch((error) => logger.warn("heartbeat failed", { jobId, error: safeErrorMessage(error, "unknown") }));
+  }, HEARTBEAT_INTERVAL_MS);
   let passed: boolean;
   try {
     const run = await verifyManifest(db, storage, row.job.organizationId, row.manifest.id);
@@ -538,6 +551,8 @@ export async function finishVerification(db: Database, storage: ObjectStorage, j
   } catch (error) {
     logger.warn("verification postponed", { jobId, error: safeErrorMessage(error, "unknown") });
     return { status: "verification_pending" };
+  } finally {
+    clearInterval(timer);
   }
 
   const status: JobStatus = !passed ? "failed" : row.manifest.completionStatus === "partial" ? "partially_succeeded" : "succeeded";
@@ -556,9 +571,9 @@ export async function finishVerification(db: Database, storage: ObjectStorage, j
   await notifyOrg(
     db,
     row.job.organizationId,
-    passed ? "backup.completed" : "backup.failed",
-    `Backup job ${jobId}`,
-    `Status: ${status}`,
+    !passed ? "backup.failed" : status === "partially_succeeded" ? "backup.partial" : "backup.completed",
+    `Backup of ${await sourceName(db, row.job)} ${!passed ? "failed" : status === "partially_succeeded" ? "is incomplete" : "succeeded"}`,
+    `${!passed ? "The stored files did not pass the integrity check" : status === "partially_succeeded" ? "Some resources were not captured" : "The stored files passed the integrity check"}\nJob ${jobId}`,
   );
   return { status };
 }
@@ -579,26 +594,21 @@ export async function verifyManifest(db: Database, storage: ObjectStorage, organ
   const artifacts = await db.select().from(backupArtifacts).where(eq(backupArtifacts.manifestId, manifestId));
 
   const findings: VerificationFinding[] = [];
-  const check = async (storageKey: string, expected: string): Promise<Buffer | null> => {
-    try {
-      const data = await storage.getObject(storageKey);
-      const matched = verifyArtifactBuffer(data, expected);
-      findings.push({ storageKey, expected, status: matched ? "matched" : "mismatched" });
-      return matched ? data : null;
-    } catch (error) {
-      // An outage says nothing about the artifact, so it must not be recorded as a failed check.
-      if (!(error instanceof ObjectNotFoundError)) {
-        throw new ApiError("STORAGE_UNAVAILABLE", "Backup storage could not be read. Try again later.", 503);
-      }
-      findings.push({ storageKey, expected, status: "missing" });
-      return null;
-    }
+  const check = async (storageKey: string, expected: string) => {
+    const status = await checkStored(storage, storageKey, expected);
+    findings.push({ storageKey, expected, status });
+    return status === "matched";
   };
 
   for (const artifact of artifacts) await check(artifact.storageKey, artifact.checksum);
   if (manifest.documentKey) {
-    const data = await check(manifest.documentKey, manifest.checksums[manifest.documentKey] ?? "");
-    if (data) {
+    const checksum = manifest.checksums[manifest.documentKey] ?? "";
+    if (await check(manifest.documentKey, checksum)) {
+      const data = await readArtifact(storage, {
+        storageKey: manifest.documentKey,
+        checksum,
+        encryption: manifest.encryptionMetadata,
+      });
       // The stored manifest and the database must describe the same artifacts.
       const listed = new Map((JSON.parse(data.toString("utf8")) as BackupManifestDocument).artifacts.map((a) => [a.storageKey, a.checksum]));
       const agrees = listed.size === artifacts.length && artifacts.every((a) => listed.get(a.storageKey) === a.checksum);

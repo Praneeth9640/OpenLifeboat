@@ -17,7 +17,7 @@ export function resolveRestorePath(path: unknown): string | null {
 
 export const fixtureConnector: Connector = {
   id: "fixture",
-  version: "0.3.0",
+  version: "0.4.0",
   displayName: "Fixture Demo",
   configSchema: {
     fields: [

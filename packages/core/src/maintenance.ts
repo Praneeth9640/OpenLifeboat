@@ -2,7 +2,7 @@ import { and, eq, isNull, lt, sql } from "drizzle-orm";
 import { backupJobs, recoveryDrills, restoreJobs, type Database } from "@openlifeboat/db";
 import type { ObjectStorage } from "@openlifeboat/storage";
 import { logger } from "@openlifeboat/observability";
-import { attemptPrefix, discardAttempt, finishVerification, MAX_BACKUP_ATTEMPTS } from "./jobs.js";
+import { attemptPrefix, discardAttempt, finishVerification, MAX_BACKUP_ATTEMPTS, sourceName } from "./jobs.js";
 import { createPolicyDrill } from "./drills.js";
 import { notifyOrg } from "./notify.js";
 
@@ -56,7 +56,7 @@ export async function reconcileJobs(db: Database, storage: ObjectStorage, queue:
         .update(backupJobs)
         .set({ errorCode: "WORKER_INTERRUPTED", errorMessage: "The worker stopped before the backup finished" })
         .where(eq(backupJobs.id, job.id));
-      await notifyOrg(db, job.organizationId, "backup.failed", `Backup job ${job.id} was interrupted`, "The worker stopped before the backup finished");
+      await notifyOrg(db, job.organizationId, "backup.failed", `Backup of ${await sourceName(db, job)} was interrupted`, `The worker stopped before the backup finished\nJob ${job.id}`);
     }
   }
 

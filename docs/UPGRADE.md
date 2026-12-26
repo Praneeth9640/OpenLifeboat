@@ -7,6 +7,21 @@
 
 Migrations only go forward. To go back, restore the metadata backup and start the old version.
 
+Versions 0.2.0 and 0.3.0 were never released on their own. To go from 0.1.0 to 0.4.0, read all sections below.
+
+## 0.3.0 to 0.4.0
+
+- **Check your encryption key first.** `OPENLIFEBOAT_ENCRYPTION_KEY` now encrypts every new backup. Keep a copy somewhere
+  else. If you still use the value from `.env.example`, it is public. To replace it, set your own key before the upgrade,
+  then enter all integration secrets again.
+- Existing backups stay as they are, unencrypted, and can still be verified, restored and downloaded.
+- **The `minio` service in Compose is gone**, because its image can no longer be downloaded. The new optional `s3` service
+  starts empty. If you kept backups in `minio`, copy the bucket to other S3 storage before you upgrade. The old volume
+  `miniodata` is not deleted.
+- The sign-in form no longer fills in the example account.
+- Connectors of your own: read large artifacts with `ctx.openArtifact`, and pass a stream to `ctx.writeArtifact`.
+  `readArtifact` still works.
+
 ## 0.2.0 to 0.3.0
 
 - GitHub backups now include all code and history, so they need more storage, and `git` on the worker.

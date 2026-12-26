@@ -83,7 +83,7 @@ async function listRepos(
 
 export const githubConnector: Connector = {
   id: "github",
-  version: "0.3.0",
+  version: "0.4.0",
   displayName: "GitHub",
   configSchema: {
     fields: [
@@ -117,7 +117,7 @@ export const githubConnector: Connector = {
         verify: true,
         restore: false,
         limitations: [
-          "Every branch and tag with full history, up to 1 GiB per repository",
+          "Every branch and tag with full history",
           "Git LFS files and submodule contents are not included",
           "Not pushed back to GitHub automatically: export repository.bundle and run git clone on it",
         ],
@@ -173,17 +173,18 @@ export const githubConnector: Connector = {
         const code: ResourceRef = { type: "repository_code", id: `${repo.id}#code`, name: `${repo.id} (code)` };
         try {
           const url = `${process.env.OPENLIFEBOAT_GITHUB_GIT_URL ?? "https://github.com"}/${repo.id}.git`;
-          const result = await bundleRepository(url, metadata.default_branch, secret, ctx.signal);
-          if (result) {
-            const bundlePath = `${folder}/repository.bundle`;
-            await ctx.writeArtifact({ relativePath: bundlePath, data: result.bundle, contentType: "application/x-git-bundle" });
+          const bundlePath = `${folder}/repository.bundle`;
+          const store = async (bundle: AsyncIterable<Buffer>, refs: Refs) => {
+            await ctx.writeArtifact({ relativePath: bundlePath, data: bundle, contentType: "application/x-git-bundle" });
             await ctx.writeArtifact({
               relativePath: `${folder}/refs.json`,
-              data: Buffer.from(JSON.stringify(result.refs, null, 2), "utf8"),
+              data: Buffer.from(JSON.stringify(refs, null, 2), "utf8"),
               contentType: "application/json",
             });
-            resources.push({ ...code, artifactPath: bundlePath });
-          } else skipped.push({ ...code, reason: "The repository is empty" });
+          };
+          const stored = await bundleRepository(url, metadata.default_branch, store, secret, ctx.signal);
+          if (stored) resources.push({ ...code, artifactPath: bundlePath });
+          else skipped.push({ ...code, reason: "The repository is empty" });
         } catch (error) {
           if (!(error instanceof ConnectorError) || !["permission", "validation", "fatal"].includes(error.errorClass)) throw error;
           failed.push({ ...code, reason: error.message });
@@ -225,7 +226,7 @@ export const githubConnector: Connector = {
       const refs = JSON.parse(
         (await ctx.readArtifact(resource.artifactPath.replace(/[^/]+$/, "refs.json"))).toString("utf8"),
       ) as Refs;
-      checks.push({ name: resource.name ?? resource.id, ...(await testBundle(await ctx.readArtifact(resource.artifactPath), refs)) });
+      checks.push({ name: resource.name ?? resource.id, ...(await testBundle(ctx.openArtifact(resource.artifactPath), refs)) });
     }
     if (!checks.length) throw new ConnectorError("This backup contains no repository code to test", "unsupported");
     return checks;

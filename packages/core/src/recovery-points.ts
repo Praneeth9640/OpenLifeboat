@@ -1,9 +1,9 @@
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { backupArtifacts, backupJobs, backupManifests, integrations, type Database } from "@openlifeboat/db";
 import { getConnector } from "@openlifeboat/connector-sdk";
-import { verifyArtifactBuffer } from "@openlifeboat/manifest";
-import { ObjectNotFoundError, type ObjectStorage } from "@openlifeboat/storage";
-import { ApiError, badRequest, conflict, notFound } from "./errors.js";
+import type { ObjectStorage } from "@openlifeboat/storage";
+import { openArtifact, readArtifact } from "./artifacts.js";
+import { badRequest, notFound } from "./errors.js";
 import { recordAudit } from "./audit.js";
 
 type Actor = { organizationId: string; actorId: string };
@@ -53,18 +53,28 @@ async function findManifest(db: Database, organizationId: string, id: string) {
 }
 
 export async function getRecoveryPoint(db: Database, organizationId: string, id: string) {
-  const { documentKey: _documentKey, checksums: _checksums, ...recoveryPoint } = await findManifest(db, organizationId, id);
-  const artifacts = await db
+  const { documentKey: _documentKey, checksums: _checksums, encryptionMetadata, ...recoveryPoint } = await findManifest(
+    db,
+    organizationId,
+    id,
+  );
+  const rows = await db
     .select({
       id: backupArtifacts.id,
       relativePath: backupArtifacts.relativePath,
       sizeBytes: backupArtifacts.sizeBytes,
       checksum: backupArtifacts.checksum,
+      encryption: backupArtifacts.encryptionMetadata,
     })
     .from(backupArtifacts)
     .where(eq(backupArtifacts.manifestId, id))
     .orderBy(backupArtifacts.relativePath);
-  return { ...recoveryPoint, artifacts };
+  // `checksum` is the SHA-256 of the file as downloaded.
+  const artifacts = rows.map(({ checksum, encryption, ...artifact }) => ({
+    ...artifact,
+    checksum: String(encryption.contentChecksum ?? checksum),
+  }));
+  return { ...recoveryPoint, encrypted: Boolean(encryptionMetadata.format), artifacts };
 }
 
 /** Protected recovery points are never removed by retention. */
@@ -87,32 +97,33 @@ export async function setRecoveryPointProtection(db: Database, input: Actor & { 
   });
 }
 
-export async function readVerified(storage: ObjectStorage, storageKey: string, checksum: string): Promise<Buffer> {
-  let data: Buffer;
-  try {
-    data = await storage.getObject(storageKey);
-  } catch (error) {
-    if (error instanceof ObjectNotFoundError) throw conflict("ARTIFACT_MISSING", "The artifact is missing from storage");
-    throw new ApiError("STORAGE_UNAVAILABLE", "Backup storage could not be read. Try again later.", 503);
-  }
-  if (!verifyArtifactBuffer(data, checksum)) {
-    throw conflict("ARTIFACT_CORRUPTED", "The artifact does not match its recorded checksum");
-  }
-  return data;
+/** Waits for the first chunk, so that a missing or small damaged artifact is an error response, not a broken download. */
+async function started(source: AsyncGenerator<Uint8Array>): Promise<AsyncIterable<Uint8Array>> {
+  const first = await source.next();
+  return (async function* () {
+    try {
+      if (!first.done) yield first.value;
+      yield* source;
+    } finally {
+      await source.return(undefined);
+    }
+  })();
 }
 
-/** Reads the manifest (no `artifactId`) or one artifact, checked against its recorded checksum. */
+export type Download = { fileName: string; data: Buffer | AsyncIterable<Uint8Array>; sizeBytes: number };
+
+/** Opens the manifest (no `artifactId`) or one artifact, decrypted and checked against its recorded checksum. */
 export async function exportFromRecoveryPoint(
   db: Database,
   storage: ObjectStorage,
   input: Actor & { id: string; artifactId?: string },
-): Promise<{ fileName: string; data: Buffer }> {
+): Promise<Download> {
   const manifest = await findManifest(db, input.organizationId, input.id);
   if (!getConnector(manifest.connectorId)?.getCapabilities().some((c) => c.export)) {
     throw badRequest("EXPORT_UNSUPPORTED", "This connector does not support export");
   }
 
-  let result: { fileName: string; data: Buffer };
+  let result: Download;
   if (input.artifactId) {
     const [artifact] = await db
       .select()
@@ -122,16 +133,19 @@ export async function exportFromRecoveryPoint(
     if (!artifact) throw notFound("ARTIFACT_NOT_FOUND", "Artifact was not found");
     result = {
       fileName: artifact.relativePath.replaceAll("/", "__"),
-      data: await readVerified(storage, artifact.storageKey, artifact.checksum),
+      data: await started(openArtifact(storage, { ...artifact, encryption: artifact.encryptionMetadata })),
+      sizeBytes: artifact.sizeBytes,
     };
   } else {
     if (!manifest.documentKey) {
       throw notFound("MANIFEST_DOCUMENT_NOT_FOUND", "This backup predates stored manifest documents");
     }
-    result = {
-      fileName: `manifest-${manifest.id}.json`,
-      data: await readVerified(storage, manifest.documentKey, manifest.checksums[manifest.documentKey] ?? ""),
-    };
+    const data = await readArtifact(storage, {
+      storageKey: manifest.documentKey,
+      checksum: manifest.checksums[manifest.documentKey] ?? "",
+      encryption: manifest.encryptionMetadata,
+    });
+    result = { fileName: `manifest-${manifest.id}.json`, data, sizeBytes: data.length };
   }
   await recordAudit(db, {
     ...input,

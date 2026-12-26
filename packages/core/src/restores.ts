@@ -12,12 +12,12 @@ import { getConnector, type ResourceRef, type RestorePreview, type RestoreResult
 import { isSupportedSchemaVersion } from "@openlifeboat/manifest";
 import type { ObjectStorage } from "@openlifeboat/storage";
 import { logger, redactObject } from "@openlifeboat/observability";
+import { artifactReader } from "./artifacts.js";
 import { badRequest, conflict, notFound } from "./errors.js";
 import { recordAudit } from "./audit.js";
 import { integrationSecret } from "./integrations.js";
 import { HEARTBEAT_INTERVAL_MS, safeErrorMessage } from "./jobs.js";
 import { notifyOrg } from "./notify.js";
-import { readVerified } from "./recovery-points.js";
 
 export type RestoreScope = { resources?: Array<{ type: string; id: string }> };
 
@@ -236,11 +236,7 @@ export async function runRestoreJob(db: Database, storage: ObjectStorage, restor
         jobId: restoreId,
         scope: restore.scope,
         destination,
-        readArtifact: async (relativePath) => {
-          const artifact = artifacts.find((a) => a.relativePath === relativePath);
-          if (!artifact) throw new Error(`Artifact not found: ${relativePath}`);
-          return readVerified(storage, artifact.storageKey, artifact.checksum);
-        },
+        ...artifactReader(storage, artifacts, (path) => new Error(`Artifact not found: ${path}`)),
       },
       resources,
     );
@@ -271,9 +267,9 @@ export async function runRestoreJob(db: Database, storage: ObjectStorage, restor
   await notifyOrg(
     db,
     restore.organizationId,
-    status === "failed" ? "restore.failed" : "restore.completed",
-    `Restore ${restoreId}`,
-    `Status: ${status}`,
+    status === "failed" ? "restore.failed" : status === "partially_succeeded" ? "restore.partial" : "restore.completed",
+    status === "failed" ? "A restore failed" : status === "partially_succeeded" ? "A restore is incomplete" : "A restore succeeded",
+    `${result.error ? `${String(result.error)}\n` : ""}Restore ${restoreId}`,
   );
 }
 

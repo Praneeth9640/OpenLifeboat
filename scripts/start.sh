@@ -26,7 +26,8 @@ for _ in $(seq 1 60); do
     printf '\n\nOpenLifeboat is ready: %s\n' "$url"
     if $created; then
       printf '  Email:    %s\n  Password: %s\n\n' "$(sed -n 's/^BOOTSTRAP_EMAIL=//p' .env)" "$password"
-      echo "Keep a copy of .env in a safe place. It holds the key that protects your stored credentials."
+      echo "IMPORTANT: copy .env to a safe place outside this machine. It holds the key that encrypts"
+      echo "your backups. Without it, no backup can be restored."
     else
       echo "Sign in with your existing account."
     fi

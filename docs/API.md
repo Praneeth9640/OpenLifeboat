@@ -8,6 +8,8 @@ Base path: `/api/v1`. Requests and responses are JSON. The `/docs` page lists th
 - **Cross-site requests:** writes with an `Origin` other than `WEB_ORIGIN` or the API's own address get 403.
 - **Errors:** `{ "code": "...", "message": "...", "status": 400 }`. Use `code` in programs; messages can change.
 - **Not found:** an ID from another organization returns 404, the same as an unknown ID.
+- **Generated passwords:** until the user has replaced it, other requests return 403 with `PASSWORD_CHANGE_REQUIRED`.
+- **Downloads:** decrypted, with a `content-length`. If a large file turns out to be damaged, the connection ends early.
 - **Pages:** `limit` (1 to 200, default 50) and `offset`. Only `/backup-jobs` also returns `total`.
 - **Rate limits:** 600 requests per minute per address, and 10 for sign-in. Exceeding them returns 429.
 - **Idempotency:** creating a job or a restore is not idempotent; a repeated request creates another one.
@@ -19,6 +21,15 @@ Base path: `/api/v1`. Requests and responses are JSON. The `/docs` page lists th
 | `GET /health`, `GET /ready` | none | Status; `/ready` returns 503 when degraded |
 | `GET /metrics` | metrics token | Prometheus metrics |
 | `POST /auth/sign-in`, `POST /auth/sign-out`, `GET /auth/me` | none | Session |
+| `POST /auth/password` | signed in | Change the own password: `currentPassword`, `newPassword` |
+| `GET /members` | `org:admin` | Users of the organization |
+| `POST /members` | `org:admin` | Add: `email`, `displayName`, `role`, `canRestore`. Returns `temporaryPassword` once |
+| `PATCH /members/{id}` | `org:admin` | Change `role`, `canRestore`, or `status` (`active`, `disabled`) |
+| `POST /members/{id}/reset-password` | `org:admin` | Returns a new `temporaryPassword` once |
+| `GET /alert-channels` | `alert:write` | List, without the URLs |
+| `POST /alert-channels` | `alert:write` | Create: `name`, `events` (`problems`, `all`), `channel` (`type` and `url`, `secret` or `address`) |
+| `PATCH /alert-channels/{id}`, `DELETE /alert-channels/{id}` | `alert:write` | Change `name`, `events`, `enabled`; delete |
+| `POST /alert-channels/{id}/test` | `alert:write` | Send a test alert and return the result |
 | `GET /setup` | signed in | First-run checklist |
 | `GET /connectors` | signed in | Connectors and capabilities |
 | `GET /integrations` | `integration:read` | List |
@@ -47,7 +58,7 @@ Base path: `/api/v1`. Requests and responses are JSON. The `/docs` page lists th
 | `GET /audit-events` | `audit:read` | Audit trail |
 | `GET /notifications` | `notification:read` | Own notifications |
 
-`owner` and `backup_admin` have every permission above. `operator` can read, cancel jobs and preview restores. `viewer`
+`owner` has every permission above. `backup_admin` has all except `org:admin`. `operator` can read, cancel jobs and preview restores. `viewer`
 can only read.
 
 ## Restores

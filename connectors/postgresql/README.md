@@ -14,7 +14,7 @@
 
 - Roles, tablespaces, and some extension objects may be incomplete
 - Large objects and cross-major-version restores require operator validation
-- The dump is held in worker memory, so very large databases are not suitable yet
+- Always a full dump, so time and storage grow with the database
 - Restore needs an empty database. It runs in one transaction, so a conflict changes nothing. Overwriting is not supported
 - A successful restore means every statement ran. The restored data is not compared with the source
 

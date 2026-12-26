@@ -2,7 +2,16 @@ import { Worker } from "bullmq";
 import { loadEnv, logger } from "@openlifeboat/observability";
 loadEnv();
 import { createDb } from "@openlifeboat/db";
-import { applyRetention, createPolicyDrill, reconcileJobs, runBackupJob, runDrill, runRestoreJob } from "@openlifeboat/core";
+import {
+  applyRetention,
+  createPolicyDrill,
+  deliverAlerts,
+  reconcileJobs,
+  removeOldDeliveries,
+  runBackupJob,
+  runDrill,
+  runRestoreJob,
+} from "@openlifeboat/core";
 import { BACKUP_QUEUE, createQueues, createRedisConnection, DRILL_QUEUE, RESTORE_QUEUE } from "@openlifeboat/queue";
 import { storageFromEnv } from "@openlifeboat/storage";
 import "@openlifeboat/connector-fixture";
@@ -10,6 +19,7 @@ import "@openlifeboat/connector-github";
 import "@openlifeboat/connector-postgresql";
 
 const RECONCILE_MS = 30_000;
+const ALERTS_MS = 5_000;
 const RETENTION_MS = 60 * 60 * 1000;
 const concurrency = Math.max(1, Number(process.env.WORKER_CONCURRENCY) || 2);
 
@@ -77,9 +87,11 @@ function repeat(name: string, intervalMs: number, task: () => Promise<unknown>) 
 }
 const timers = [
   repeat("job reconciliation", RECONCILE_MS, () => reconcileJobs(db, storage, queues.jobs)),
+  repeat("alert delivery", ALERTS_MS, () => deliverAlerts(db)),
   repeat("retention", RETENTION_MS, async () => {
     const result = await applyRetention(db, storage);
     if (result.expired || result.purged) logger.info("retention applied", result);
+    await removeOldDeliveries(db);
   }),
 ];
 

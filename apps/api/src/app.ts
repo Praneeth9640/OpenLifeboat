@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { Readable } from "node:stream";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import cors from "@fastify/cors";
 import cookie from "@fastify/cookie";
@@ -12,35 +13,47 @@ import {
   assertPermission,
   bootstrapIfNeeded,
   cancelBackupJob,
+  changePassword,
+  createAlertChannel,
   createDrill,
   createIntegration,
+  createMember,
   createPolicy,
   createRestoreJob,
+  deleteAlertChannel,
   deleteIntegration,
+  emailConfigured,
   enqueueBackupJob,
   exportFromRecoveryPoint,
   getBackupJob,
   getRecoveryPoint,
   getRestore,
+  listAlertChannels,
   listBackupJobs,
   listDrills,
   listIntegrations,
+  listMembers,
   listPolicies,
   listRecoveryPoints,
   listRestores,
   previewRestore,
   recordAudit,
+  resetMemberPassword,
   resolveSession,
   retryBackupJob,
   rotateIntegrationSecret,
   setRecoveryPointProtection,
   signIn,
   signOut,
+  testAlertChannel,
   unauthorized,
+  updateAlertChannel,
+  updateMember,
   updatePolicy,
   validateIntegration,
   verifyManifest,
   type AuthUser,
+  type Download,
   type Permission,
 } from "@openlifeboat/core";
 import {
@@ -53,6 +66,7 @@ import {
   recoveryDrills,
   type Database,
 } from "@openlifeboat/db";
+import { usesExampleKey } from "@openlifeboat/crypto";
 import { listConnectors } from "@openlifeboat/connector-sdk";
 import { createCorrelationId, logger } from "@openlifeboat/observability";
 import { createQueues, type Queues } from "@openlifeboat/queue";
@@ -158,23 +172,29 @@ export async function buildApp(deps?: AppDependencies) {
     openapi: {
       info: {
         title: "OpenLifeboat API",
-        version: "0.3.0",
+        version: "0.4.0",
         description: "Control plane API for backup, verification, and recovery",
       },
     },
   });
   await app.register(swaggerUi, { routePrefix: "/docs" });
 
+  if (usesExampleKey()) {
+    logger.warn("OPENLIFEBOAT_ENCRYPTION_KEY is the public example value, so stored credentials and backups are not protected");
+  }
   await bootstrapIfNeeded(db);
   await storage.ensureBucket().catch((error: Error) => {
     logger.warn("object storage is not ready", { error: error.message });
   });
 
-  async function currentUser(req: FastifyRequest): Promise<AuthUser> {
+  async function currentUser(req: FastifyRequest, allowGeneratedPassword = false): Promise<AuthUser> {
     const token = req.cookies[SESSION_COOKIE];
     if (!token) throw unauthorized();
     const user = await resolveSession(token, db);
     if (!user) throw unauthorized("Session expired or invalid");
+    if (user.mustChangePassword && !allowGeneratedPassword) {
+      throw new ApiError("PASSWORD_CHANGE_REQUIRED", "Choose your own password first", 403);
+    }
     return user;
   }
   async function authorize(req: FastifyRequest, permission: Permission) {
@@ -269,7 +289,60 @@ export async function buildApp(deps?: AppDependencies) {
     reply.clearCookie(SESSION_COOKIE, { path: "/" });
     return { ok: true };
   });
-  app.get("/api/v1/auth/me", async (req) => ({ user: await currentUser(req) }));
+  app.get("/api/v1/auth/me", async (req) => ({ user: await currentUser(req, true) }));
+  app.post("/api/v1/auth/password", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async (req) => {
+    const user = await currentUser(req, true);
+    await changePassword(db, {
+      organizationId: user.organizationId,
+      actorId: user.id,
+      ...parse(schemas.changePasswordBody, req.body),
+      sessionToken: req.cookies[SESSION_COOKIE]!,
+    });
+    return { ok: true };
+  });
+
+  app.get("/api/v1/members", async (req) => {
+    const { user } = await authorize(req, "org:admin");
+    return { members: await listMembers(db, user.organizationId) };
+  });
+  app.post("/api/v1/members", async (req, reply) => {
+    const { actor } = await authorize(req, "org:admin");
+    reply.header("cache-control", "no-store");
+    return createMember(db, { ...actor, ...parse(schemas.createMemberBody, req.body) });
+  });
+  app.patch("/api/v1/members/:id", async (req) => {
+    const { actor } = await authorize(req, "org:admin");
+    const { id } = parse(schemas.idParams, req.params);
+    return { member: await updateMember(db, { ...actor, id, changes: parse(schemas.updateMemberBody, req.body) }) };
+  });
+  app.post("/api/v1/members/:id/reset-password", async (req, reply) => {
+    const { actor } = await authorize(req, "org:admin");
+    reply.header("cache-control", "no-store");
+    return resetMemberPassword(db, { ...actor, ...parse(schemas.idParams, req.params) });
+  });
+
+  app.get("/api/v1/alert-channels", async (req) => {
+    const { user } = await authorize(req, "alert:write");
+    return { channels: await listAlertChannels(db, user.organizationId), emailConfigured: emailConfigured() };
+  });
+  app.post("/api/v1/alert-channels", async (req) => {
+    const { actor } = await authorize(req, "alert:write");
+    return { channel: await createAlertChannel(db, { ...actor, ...parse(schemas.createAlertChannelBody, req.body) }) };
+  });
+  app.patch("/api/v1/alert-channels/:id", async (req) => {
+    const { actor } = await authorize(req, "alert:write");
+    const { id } = parse(schemas.idParams, req.params);
+    return { channel: await updateAlertChannel(db, { ...actor, id, changes: parse(schemas.updateAlertChannelBody, req.body) }) };
+  });
+  app.delete("/api/v1/alert-channels/:id", async (req) => {
+    const { actor } = await authorize(req, "alert:write");
+    await deleteAlertChannel(db, { ...actor, ...parse(schemas.idParams, req.params) });
+    return { ok: true };
+  });
+  app.post("/api/v1/alert-channels/:id/test", async (req) => {
+    const { actor } = await authorize(req, "alert:write");
+    return testAlertChannel(db, { ...actor, ...parse(schemas.idParams, req.params) });
+  });
 
   app.get("/api/v1/connectors", async (req) => {
     await currentUser(req);
@@ -387,13 +460,15 @@ export async function buildApp(deps?: AppDependencies) {
     await announce(queues.jobs.enqueueDrill(drill.id), drill.id);
     return { drill };
   });
-  function sendDownload(reply: FastifyReply, file: { fileName: string; data: Buffer }) {
+  function sendDownload(reply: FastifyReply, file: Download) {
     return reply
       .type("application/octet-stream")
       .header("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(file.fileName)}`)
       .header("x-content-type-options", "nosniff")
       .header("cache-control", "no-store")
-      .send(file.data);
+      // If the artifact turns out to be damaged, the connection ends early and the length shows it.
+      .header("content-length", file.sizeBytes)
+      .send(Buffer.isBuffer(file.data) ? file.data : Readable.from(file.data, { objectMode: false }));
   }
   app.get("/api/v1/recovery-points/:id/manifest", async (req, reply) => {
     const { actor } = await authorize(req, "backup:export");

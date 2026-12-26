@@ -60,7 +60,7 @@ textarea {
 
 .shell {
   display: grid;
-  grid-template-columns: 240px 1fr;
+  grid-template-columns: 240px minmax(0, 1fr);
   min-height: 100vh;
 }
 
@@ -229,18 +229,20 @@ button.danger {
 
 @media (max-width: 900px) {
   .shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .sidebar {
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }
   .grid.two {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
 .table-wrap {
+  /* Keeps absolutely positioned labels inside the scroll area. */
+  position: relative;
   overflow-x: auto;
 }
 
@@ -271,4 +273,10 @@ button:disabled {
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+.generated {
+  font-size: 1.15rem;
+  user-select: all;
+  overflow-wrap: anywhere;
 }

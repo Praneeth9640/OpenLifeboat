@@ -41,6 +41,7 @@ export const users = pgTable("users", {
   displayName: text("display_name").notNull(),
   passwordHash: text("password_hash").notNull(),
   status: text("status").notNull().default("active"),
+  mustChangePassword: boolean("must_change_password").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -153,6 +154,7 @@ export const backupManifests = pgTable("backup_manifests", {
   expiredAt: timestamp("expired_at", { withTimezone: true }),
   purgedAt: timestamp("purged_at", { withTimezone: true }),
   documentKey: text("document_key"),
+  encryptionMetadata: jsonb("encryption_metadata").$type<Record<string, unknown>>().notNull().default({}),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -245,5 +247,36 @@ export const notifications = pgTable("notifications", {
   title: text("title").notNull(),
   body: text("body").notNull(),
   status: text("status").notNull().default("unread"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const alertChannels = pgTable("alert_channels", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  organizationId: uuid("organization_id")
+    .notNull()
+    .references(() => organizations.id),
+  type: text("type").$type<"webhook" | "slack" | "email">().notNull(),
+  name: text("name").notNull(),
+  /** Safe to show: an email address, or only the host of a URL. */
+  target: text("target").notNull(),
+  encryptedConfig: text("encrypted_config").notNull(),
+  events: text("events").$type<"problems" | "all">().notNull().default("problems"),
+  enabled: boolean("enabled").notNull().default(true),
+  lastSentAt: timestamp("last_sent_at", { withTimezone: true }),
+  lastError: text("last_error"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const alertDeliveries = pgTable("alert_deliveries", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  channelId: uuid("channel_id")
+    .notNull()
+    .references(() => alertChannels.id, { onDelete: "cascade" }),
+  eventType: text("event_type").notNull(),
+  title: text("title").notNull(),
+  body: text("body").notNull(),
+  status: text("status").$type<"pending" | "sent" | "failed">().notNull().default("pending"),
+  attempt: integer("attempt").notNull().default(0),
+  nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });

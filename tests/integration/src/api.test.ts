@@ -175,7 +175,7 @@ describeWithDatabase("HTTP API", () => {
     expect(JSON.parse((await session.call("GET", `/recovery-points/${manifestId}/manifest`)).text).backupId).toBe(jobId);
     const url = `/recovery-points/${manifestId}/artifacts/${point.artifacts[0].id}`;
     expect((await session.call("GET", url)).text).toBe("exported");
-    const key = [...ctx.storage.store.keys()].find((k) => k.includes(jobId) && k.endsWith("demo.txt"))!;
+    const key = [...ctx.storage.store.keys()].find((k) => k.includes(jobId) && k.endsWith("demo.txt.enc"))!;
     ctx.storage.store.set(key, Buffer.from("tampered"));
     expect(await session.call("GET", url)).toMatchObject({ status: 409, body: { code: "ARTIFACT_CORRUPTED" } });
   });

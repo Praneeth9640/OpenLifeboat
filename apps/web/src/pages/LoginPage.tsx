@@ -4,8 +4,8 @@ import { useAuth } from "../auth";
 
 export function LoginPage() {
   const { user, signIn } = useAuth();
-  const [email, setEmail] = useState("admin@example.com");
-  const [password, setPassword] = useState("ChangeMeNow!");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -34,12 +34,13 @@ export function LoginPage() {
         <form className="stack" onSubmit={onSubmit}>
           <label>
             Email
-            <input value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" />
+            <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" />
           </label>
           <label>
             Password
             <input
               type="password"
+              required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               autoComplete="current-password"

@@ -10,9 +10,9 @@ Source: `OpenLifeboat_Complete_Project_Requirements_SRS.docx` (OL-SRS-001, versi
 | ID | Requirement | Status | Notes |
 | --- | --- | --- | --- |
 | FR-001 | Secure sign-in and sign-out | Done | Argon2id, hashed session tokens, sign-in rate limit |
-| FR-002 | Account recovery (SHOULD) | Partial | Operator command only; no self-service flow |
+| FR-002 | Account recovery (SHOULD) | Partial | By an owner or by operator command; no self-service flow |
 | FR-003 | Organization scope | Done | Cross-organization access is tested on every ID-based endpoint |
-| FR-004 | Role-based authorization | Partial | Enforced on the API. There is no way yet to add users or change roles |
+| FR-004 | Role-based authorization | Done | Owners add users, change roles and disable accounts |
 | FR-005 | Connector catalogue | Done | |
 | FR-006 | Configure and validate a connection | Done | |
 | FR-007 | Secret protection | Done | AES-256-GCM; write-only; can be replaced |
@@ -24,7 +24,7 @@ Source: `OpenLifeboat_Complete_Project_Requirements_SRS.docx` (OL-SRS-001, versi
 | FR-013 | Progress (SHOULD) | Done | Stages only, no source data |
 | FR-014 | Safe retry | Done | Three attempts for transient errors; manual retry creates a new job |
 | FR-015 | Cancellation (SHOULD) | Done | Takes effect at a safe boundary; partial artifacts are removed |
-| FR-016 | Manifest | Done | Stored next to the artifacts; schema 1.1.0 |
+| FR-016 | Manifest | Done | Stored next to the artifacts; schema 1.2.0; encrypted |
 | FR-017 | Hash verification | Done | Artifacts and the manifest itself |
 | FR-018 | Search and filter history | Done | Integration, connector, resource, status, date |
 | FR-019 | Retention | Done | See [OPERATIONS.md](./OPERATIONS.md#retention) |
@@ -34,7 +34,7 @@ Source: `OpenLifeboat_Complete_Project_Requirements_SRS.docx` (OL-SRS-001, versi
 | FR-023 | Restore report | Done | |
 | FR-024 | Export (SHOULD) | Done | Manifest and single artifacts; no archive of a whole backup |
 | FR-025 | Audit trail | Partial | Recorded by the application; database administrators can still edit it |
-| FR-026 | Notifications (SHOULD) | Partial | In-app only |
+| FR-026 | Notifications (SHOULD) | Done | In-app, Slack, webhook and email |
 | FR-027 | Documented, versioned API | Partial | See [API.md](./API.md). The OpenAPI page lists routes without schemas |
 | FR-028 | Connector SDK (post-MVP) | Partial | Contract and example connector; no published package |
 | FR-029 | Health and readiness | Done | |
@@ -49,7 +49,7 @@ Source: `OpenLifeboat_Complete_Project_Requirements_SRS.docx` (OL-SRS-001, versi
 | NFR-001 Reliability | Done | Abandoned jobs are detected by heartbeat and retried or marked interrupted |
 | NFR-002 Consistency | Done | Success is set only after the manifest is final and verification passed |
 | NFR-003 Integrity | Done | |
-| NFR-004 Performance | **Not met** | Each artifact is held in memory, including a whole `pg_dump` |
+| NFR-004 Performance | Done | Artifacts are streamed. Checked by hand with a 1.2 GB dump and a 512 MB worker |
 | NFR-005 Scalability | Done | Workers are separate and can run in parallel |
 | NFR-006 Availability | Done | |
 | NFR-007 Maintainability | Partial | The `lint` scripts are placeholders |
@@ -61,8 +61,7 @@ Source: `OpenLifeboat_Complete_Project_Requirements_SRS.docx` (OL-SRS-001, versi
 
 ## Security requirements still open
 
-- **Artifact encryption (10.1).** Artifacts are stored as written. Encryption at rest depends on the storage provider.
-- **Encryption key rotation (10.2).** There is no command to re-encrypt secrets under a new key.
+- **Encryption key rotation (10.2).** There is no command to re-encrypt secrets and backups under a new key.
 - **Threat model (10.5).** Only the short list in [SECURITY.md](./SECURITY.md) exists.
 - **Static analysis and secret scanning (10.1).** CI runs a dependency audit only.
 
